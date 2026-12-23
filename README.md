@@ -9,6 +9,14 @@ kernel. It keeps the specialized 128-wide head path and the exact floating-point
 reduction order of the original kernel: 8 warps (256 threads) per query head,
 `float4` dot products reduced with `simd_sum`, stable softmax with
 `precise::exp`, per-warp V accumulation in key order, and warp-order summation.
+Active windows of at most 2048 scores always use that original single-pass
+kernel unchanged, even when the cache capacity is larger. Active windows above
+2048 scores (up to 8192) use a tiled two-pass kernel with the same fixed
+2048-float score tile: pass 1 computes the global row maximum over 2048-key
+tiles, and pass 2 recomputes scores tile by tile to accumulate `precise::exp`
+weights, the row sum in key order, and V in per-warp key order. Tile sums are
+accumulated deterministically in key order and warp partials are reduced in warp
+order; no per-step allocations or larger threadgroup scratch are used.
 Changing head counts, window, frequencies, gate width, or optional norm/gate
 does not reorder any reductions.
 
@@ -37,7 +45,10 @@ barriers to the caller's `metal.Encoder` (no command-buffer commit or wait):
    causal logits against cache rows `start..pos`, softmaxes them, accumulates V
    in the shared KV head (`kv_head = head / (q_heads / kv_heads)`), optionally
    multiplies each head by `sigmoid(dot(x, gate[head]))`, and writes the FP32
-   output.
+   output. With at most 2048 active scores it dispatches the original
+   single-pass `attention_causal_128` pipeline; with 2049..8192 active scores
+   it dispatches `attention_causal_128_long`, which reuses the same 2048-float
+   score tile across deterministic passes and keeps the same output layout.
 
 Half-split RoPE means pairs are `(i, i + 64)` for `i = 0..63`, and
 `rope_pairs` selects how many leading pairs rotate; the rest stay identity.
@@ -57,7 +68,7 @@ Window semantics: `window = 0` is unbounded causal attention; a nonzero
 pub struct Config {
     pub q_heads: u64,
     pub kv_heads: u64,
-    pub window: u64 = 0,      // 0 = unbounded, otherwise 1..2048
+    pub window: u64 = 0,      // 0 = unbounded, otherwise 1..8192
     pub rope_pairs: u64 = 0,  // leading split-half pairs, 0..64
 }
 
@@ -131,9 +142,14 @@ frequencies, and `q_heads * hidden * 2` for gate. Q/K/V/out row indexing uses
 32-bit offsets relative to the bound row, so `q_heads * 128` etc. must fit
 32-bit element indexing.
 
-**Context limit:** the softmax score tile is a fixed 2048-float threadgroup
-array, so cache capacity is limited to **2048 tokens** (documented and checked;
-larger keys buffers fail validation). `pos` must be below capacity.
+**Context limit:** cache capacity is limited to **8192 tokens** (documented and
+checked; larger keys buffers fail validation), and `pos` must be below capacity.
+The score scratch remains a fixed 2048-float threadgroup array in both
+attention kernels. For at most 2048 active scores the original single-pass
+kernel and reduction order are used unchanged (including sliding windows over a
+larger cache); for 2049..8192 active scores the long kernel performs the
+deterministic two-pass tiled computation with the same scratch size and the same
+API and buffers.
 
 After all calls, the caller ends the encoder, commits and waits on the command
 buffer before reading buffers from the CPU, and closes all Metal resources
@@ -142,10 +158,11 @@ including `Attention`.
 ## Validation
 
 The library validates before binding: positive head counts with
-`q_heads % kv_heads == 0`, `q_heads`/`kv_heads <= 65535`, window at most 2048,
-`rope_pairs <= 64`, minimum buffer lengths, cache row alignment/capacity/equal
-lengths, `pos < capacity`, positive gate width, and checked row offsets
-(bounds and `u64` overflow). Errors are returned as `metal.Error`.
+`q_heads % kv_heads == 0`, `q_heads`/`kv_heads <= 65535`, window at most 8192,
+`rope_pairs <= 64`, minimum buffer lengths, cache row alignment/capacity (at
+most 8192 rows)/equal lengths, `pos < capacity`, positive gate width, and
+checked row offsets (bounds and `u64` overflow). Errors are returned as
+`metal.Error`.
 
 ## Tests
 
@@ -163,6 +180,20 @@ cover:
   checking selected output, unchanged non-selected rows, untouched norm/gate/freq
   buffers, and preserved future cache rows;
 - rejection of rows past buffer bounds and `u64` offset overflow, while valid
-  `run_row(row = 1)` and `run(row = 0)` succeed on larger buffers.
+  `run_row(row = 1)` and `run(row = 0)` succeed on larger buffers;
+- long-context GQA (4 Q / 2 KV) at 2306 active scores (two tiles) and long
+  norm + gate with LFM3-shaped 16 Q / 4 KV heads and a 2048-wide gate at 2301
+  active scores, compared against the independent CPU reference with
+  pre-filled caches;
+- sliding-window attention beyond 2048 active scores (5000 rows, window 2500),
+  plus fast-path cases in larger caches: 6001 rows at exactly 2048 and 1200
+  active scores with norm/gate variants, and 8192 rows with 1501 unbounded
+  active scores;
+- the 8192 boundary (`pos = 8191`, 8192-row cache) for unbounded and
+  `window = 8192`, including norm + gate;
+- rejection of `window = 8193`, cache capacity 8193, and out-of-range
+  `pos = 8192` / `8193`;
+- preserved short-context cases (general GQA and the 128-wide LFM3-shaped
+  paths) whose CPU comparisons guard the unchanged fast-path reduction order.
 
 No model weights or full model runtime are included.

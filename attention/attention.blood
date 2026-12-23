@@ -19,11 +19,14 @@
 /// per warp in key order and summed across warps in warp order. Configuring
 /// its parameters does not reorder any floating-point reductions.
 ///
-/// Context capacity is limited to 2048 tokens because the softmax scores live
-/// in a fixed 2048-float threadgroup array.
+/// Context capacity is 8192 tokens. Active windows of at most 2048 scores use
+/// the original single-pass kernel with a fixed 2048-float score tile; longer
+/// active windows use a tiled two-pass kernel with the same fixed 2048-float
+/// scratch and the same 8-warp reduction structure.
 namespace attention
 
-const MAX_CONTEXT: u64 = 2048
+const FAST_CONTEXT: u64 = 2048
+const MAX_CONTEXT: u64 = 8192
 const HEAD_DIM: u64 = 128
 const FREQ_BYTES: u64 = 256
 const NORM_BYTES: u64 = 256
@@ -246,6 +249,171 @@ kernel void attention_causal_128(
         out4[head * 32u + lane] = total * gate_scale;
     }
 }
+
+// Stage 2 (long active windows): one 256-thread (8 SIMD-group) block per query
+// head. The fixed 2048-float score array is reused tile by tile: pass 1 finds
+// the exact global row maximum, then pass 2 recomputes scores per tile,
+// accumulates exp weights and the row sum, and accumulates V in key order.
+// Tile boundaries preserve each warp's key order; tile sums are added in key
+// order and the warp partials are reduced in warp order. The unnormalized V
+// accumulator is scaled once by 1 / row_sum after the warp reduction.
+// params: [0] pos, [1] window, [2] q_heads, [3] kv_heads, [4] group,
+//         [5] rope_pairs, [6] gate_width, [7] flags (bit0 norm, bit1 gate)
+kernel void attention_causal_128_long(
+    device const float* x [[buffer(0)]],
+    device const float* q [[buffer(1)]],
+    device const half* gate [[buffer(2)]],
+    device const float* keys [[buffer(3)]],
+    device const float* vals [[buffer(4)]],
+    device float* out [[buffer(5)]],
+    constant uint* params [[buffer(6)]],
+    uint head [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    const uint lane = tid & 31u;
+    const uint warp = tid >> 5u;
+    const uint pos = params[0];
+    const uint window = params[1];
+    const uint kv_heads = params[3];
+    const uint group = params[4];
+    const uint gate_width = params[6];
+    const bool has_gate = (params[7] & 2u) != 0u;
+    const uint kv_head = head / group;
+    const uint start = (window != 0u && pos + 1u > window) ? (pos + 1u - window) : 0u;
+    const uint count = pos + 1u - start;
+
+    threadgroup float scores[2048];
+    threadgroup float4 partial[8][32];
+    threadgroup float warp_red[8];
+    threadgroup float gate_parts[8];
+    threadgroup float shared_max = 0.0f;
+    threadgroup float shared_sum = 0.0f;
+
+    float gate_sum = 0.0f;
+    if (has_gate) {
+        device const half* gate_row = gate + head * gate_width;
+        for (uint k = tid; k < gate_width; k += 256u) {
+            gate_sum += x[k] * float(gate_row[k]);
+        }
+        gate_sum = simd_sum(gate_sum);
+        if (lane == 0u) {
+            gate_parts[warp] = gate_sum;
+        }
+    }
+
+    device const float4* q4 = reinterpret_cast<device const float4*>(q);
+    device const float4* keys4 = reinterpret_cast<device const float4*>(keys);
+    device const float4* vals4 = reinterpret_cast<device const float4*>(vals);
+    device float4* out4 = reinterpret_cast<device float4*>(out);
+
+    const float4 qv = q4[head * 32u + lane];
+
+    // Pass 1: exact global maximum over deterministic 2048-key tiles.
+    float row_max = -INFINITY;
+    for (uint tile_off = 0u; tile_off < count; tile_off += 2048u) {
+        const uint tile_start = start + tile_off;
+        const uint tile_count = min(2048u, count - tile_off);
+        for (uint t = warp; t < tile_count; t += 8u) {
+            const uint idx = (tile_start + t) * (kv_heads * 32u) + kv_head * 32u + lane;
+            const float4 kv = keys4[idx];
+            const float dot = qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w;
+            const float score = simd_sum(dot) * 0.08838834764831845f;
+            if (lane == 0u) {
+                scores[t] = score;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float local_max = -INFINITY;
+        for (uint i = tid; i < tile_count; i += 256u) {
+            local_max = fmax(local_max, scores[i]);
+        }
+        local_max = simd_max(local_max);
+        if (lane == 0u) {
+            warp_red[warp] = local_max;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (warp == 0u) {
+            const float part = (lane < 8u) ? warp_red[lane] : -INFINITY;
+            const float tile_max = simd_max(part);
+            if (lane == 0u) {
+                shared_max = tile_max;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        row_max = fmax(row_max, shared_max);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Pass 2: recompute tiles for exp weights, row sum, and V accumulation.
+    float row_sum = 0.0f;
+    float4 acc = float4(0.0f);
+    for (uint tile_off = 0u; tile_off < count; tile_off += 2048u) {
+        const uint tile_start = start + tile_off;
+        const uint tile_count = min(2048u, count - tile_off);
+        for (uint t = warp; t < tile_count; t += 8u) {
+            const uint idx = (tile_start + t) * (kv_heads * 32u) + kv_head * 32u + lane;
+            const float4 kv = keys4[idx];
+            const float dot = qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w;
+            const float score = simd_sum(dot) * 0.08838834764831845f;
+            if (lane == 0u) {
+                scores[t] = score;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float local_sum = 0.0f;
+        for (uint i = tid; i < tile_count; i += 256u) {
+            const float e = metal::precise::exp(scores[i] - row_max);
+            scores[i] = e;
+            local_sum += e;
+        }
+        local_sum = simd_sum(local_sum);
+        if (lane == 0u) {
+            warp_red[warp] = local_sum;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (warp == 0u) {
+            const float part = (lane < 8u) ? warp_red[lane] : 0.0f;
+            const float tile_sum = simd_sum(part);
+            if (lane == 0u) {
+                shared_sum = tile_sum;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        row_sum += shared_sum;
+
+        for (uint t = warp; t < tile_count; t += 8u) {
+            const float weight = scores[t];
+            const uint idx = (tile_start + t) * (kv_heads * 32u) + kv_head * 32u + lane;
+            acc += weight * vals4[idx];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    partial[warp][lane] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (warp == 0u) {
+        float4 total = float4(0.0f);
+        for (uint w = 0u; w < 8u; ++w) {
+            total += partial[w][lane];
+        }
+        total *= (1.0f / row_sum);
+        float gate_scale = 1.0f;
+        if (has_gate) {
+            const float gp = (lane < 8u) ? gate_parts[lane] : 0.0f;
+            const float gate_logit = simd_sum(gp);
+            if (gate_logit >= 0.0f) {
+                gate_scale = 1.0f / (1.0f + metal::precise::exp(-gate_logit));
+            } else {
+                const float e = metal::precise::exp(gate_logit);
+                gate_scale = e / (1.0f + e);
+            }
+        }
+        out4[head * 32u + lane] = total * gate_scale;
+    }
+}
 """
 
 /// Attention shape, mask and RoPE selection for one call.
@@ -271,6 +439,8 @@ pub struct Attention {
     prepare_pipe: metal.Pipeline,
     attention_fn: metal.Function,
     attention_pipe: metal.Pipeline,
+    attention_long_fn: metal.Function,
+    attention_long_pipe: metal.Pipeline,
 }
 
 /// Compile the MSL library and both compute pipelines on `dev`.
@@ -285,18 +455,38 @@ pub fn Attention.new(dev: metal.Device) -> Attention needs { metal.MetalSys } fa
     errdefer attention_fn.close()
     let attention_pipe = dev.new_pipeline(attention_fn)?
     errdefer attention_pipe.close()
+    let attention_long_fn = library.new_function("attention_causal_128_long")?
+    errdefer attention_long_fn.close()
+    let attention_long_pipe = dev.new_pipeline(attention_long_fn)?
+    errdefer attention_long_pipe.close()
 
-    if prepare_pipe.thread_execution_width() != 32u64 || attention_pipe.thread_execution_width() != 32u64 {
+    if prepare_pipe.thread_execution_width() != 32u64
+        || attention_pipe.thread_execution_width() != 32u64
+        || attention_long_pipe.thread_execution_width() != 32u64
+    {
         fail metal.Error { message: "attention: pipelines must have 32-lane SIMD groups" }
     }
-    if prepare_pipe.max_threads() < PREPARE_THREADS || attention_pipe.max_threads() < ATTENTION_THREADS {
+    if prepare_pipe.max_threads() < PREPARE_THREADS
+        || attention_pipe.max_threads() < ATTENTION_THREADS
+        || attention_long_pipe.max_threads() < ATTENTION_THREADS
+    {
         fail metal.Error { message: "attention: pipeline threadgroup limit is below the required shape" }
     }
-    Attention { library, prepare_fn, prepare_pipe, attention_fn, attention_pipe }
+    Attention {
+        library,
+        prepare_fn,
+        prepare_pipe,
+        attention_fn,
+        attention_pipe,
+        attention_long_fn,
+        attention_long_pipe,
+    }
 }
 
-/// Release both pipelines, both functions, and the shader library.
+/// Release all pipelines, functions, and the shader library.
 pub fn Attention.close(move a: Attention) needs { metal.MetalSys } {
+    metal.Pipeline.close(move a.attention_long_pipe)
+    metal.Function.close(move a.attention_long_fn)
     metal.Pipeline.close(move a.attention_pipe)
     metal.Function.close(move a.attention_fn)
     metal.Pipeline.close(move a.prepare_pipe)
@@ -348,7 +538,7 @@ priv fn encode(
         fail metal.Error { message: "attention: head counts are too large" }
     }
     if cfg.window > MAX_CONTEXT {
-        fail metal.Error { message: "attention: window must be 0 (unbounded) or at most 2048" }
+        fail metal.Error { message: "attention: window must be 0 (unbounded) or at most 8192" }
     }
     if cfg.rope_pairs > 64 {
         fail metal.Error { message: "attention: rope_pairs must be at most 64" }
@@ -373,7 +563,7 @@ priv fn encode(
     }
     let capacity = cache_bytes / kv_row_bytes
     if capacity > MAX_CONTEXT {
-        fail metal.Error { message: "attention: cache capacity exceeds 2048 tokens" }
+        fail metal.Error { message: "attention: cache capacity exceeds 8192 tokens" }
     }
     if vals.length() != cache_bytes {
         fail metal.Error { message: "attention: vals must match the keys cache byte length" }
@@ -381,6 +571,8 @@ priv fn encode(
     if pos >= capacity {
         fail metal.Error { message: "attention: pos must be below cache capacity" }
     }
+    let start = if cfg.window != 0 && pos + 1 > cfg.window { pos + 1 - cfg.window } else { 0 }
+    let active = pos + 1 - start
 
     let gate_width: u64 = 0
     let x_offset: u64 = 0
@@ -436,7 +628,11 @@ priv fn encode(
     enc.dispatch_threads((cfg.q_heads + cfg.kv_heads) * PREPARE_THREADS, 1, 1, PREPARE_THREADS, 1, 1)?
     enc.memory_barrier(.Buffers)?
 
-    enc.set_pipeline(a.attention_pipe)?
+    if active > FAST_CONTEXT {
+        enc.set_pipeline(a.attention_long_pipe)?
+    } else {
+        enc.set_pipeline(a.attention_pipe)?
+    }
     enc.set_buffer(0, x, x_offset)?
     enc.set_buffer(1, q, q_offset)?
     enc.set_buffer(2, gate, 0)?
@@ -456,7 +652,7 @@ priv fn encode(
 /// its own width (`q`/`out`: [q_heads, 128], `k`/`v`: [kv_heads, 128]).
 /// Buffers may contain additional rows. Each selected row is bound at its byte
 /// offset; other rows and the cache rows are untouched. `keys`/`vals` remain
-/// shared FP32 caches with rows [kv_heads, 128] and at most 2048 rows. `out`
+/// shared FP32 caches with rows [kv_heads, 128] and at most 8192 rows. `out`
 /// writes only the selected row. `freq` is FP32 [64] inverse frequencies.
 /// `q`/`k` are rotated in place in the selected row and cache row `pos` is
 /// written before attention reads the cache.
