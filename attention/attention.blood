@@ -44,6 +44,7 @@ const MAX_SPLITS: u64 = 128
 const PARTIAL_STRIDE: u64 = 132
 const SCRATCH_BYTES: u64 = SPLIT_HEADS * MAX_SPLITS * PARTIAL_STRIDE * 4
 const BATCH_ROWS: u64 = 16
+const MAX_WIDE_ROWS: u64 = 256
 const BATCH_SCRATCH_BYTES: u64 = SCRATCH_BYTES * BATCH_ROWS
 const HEAD_DIM: u64 = 128
 const FREQ_BYTES: u64 = 256
@@ -2379,6 +2380,7 @@ priv fn encode_batch(
     base_pos: u64,
     first_row: u64,
     rows: u64,
+    allow_mpp_offset: bool,
 ) needs { metal.MetalSys } fails { metal.Error } {
     if cfg.window != 0 {
         fail metal.Error { message: "attention batch requires unbounded attention (window = 0)" }
@@ -2492,7 +2494,7 @@ priv fn encode_batch(
     // threshold. Smaller starts and partial batches keep the existing path.
     let mpp_max_active = base_pos + first_row + rows
     let mpp_tile_end = ((mpp_max_active - 1u64) / 128u64 + 1u64) * 128u64
-    if rows == BATCH_ROWS && first_row == 0 && mpp_max_active >= 64u64
+    if rows == BATCH_ROWS && (first_row == 0 || allow_mpp_offset) && mpp_max_active >= 64u64
         && mpp_max_active <= EXACT_CONTEXT && mpp_tile_end <= capacity
     {
         match a.mpp {
@@ -2643,13 +2645,86 @@ pub fn Attention.run_norm_gate_batch(
     first_row: u64,
     rows: u64,
 ) needs { metal.MetalSys } fails { metal.Error } {
-    encode_batch(a, enc, cfg, freq, x, gate, q, k, v, q_norm, k_norm, keys, vals, out, base_pos, first_row, rows)?
+    encode_batch(a, enc, cfg, freq, x, gate, q, k, v, q_norm, k_norm, keys, vals, out, base_pos, first_row, rows, false)?
+}
+
+/// Wide batched full-attention prefill for `rows` in `1..=256` contiguous
+/// rows. Splits into 16-row dispatches in ascending causal order and binds
+/// each slice through `first_row`, so every row follows the same arithmetic as
+/// `run_norm_gate_batch` (and may use the 16-row MPP kernel for aligned
+/// slices). Requires `cfg.window == 0`.
+pub fn Attention.run_norm_gate_batch_wide(
+    a: Attention,
+    enc: metal.Encoder,
+    cfg: Config,
+    freq: metal.Buffer,
+    x: metal.Buffer,
+    q: metal.Buffer,
+    k: metal.Buffer,
+    v: metal.Buffer,
+    q_norm: metal.Buffer,
+    k_norm: metal.Buffer,
+    gate: metal.Buffer,
+    keys: metal.Buffer,
+    vals: metal.Buffer,
+    out: metal.Buffer,
+    base_pos: u64,
+    first_row: u64,
+    rows: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    if rows == 0 || rows > MAX_WIDE_ROWS {
+        fail metal.Error { message: "attention: wide batch row count must be 1..=256" }
+    }
+    if first_row > 4294967295u64 || rows > 4294967295u64 {
+        fail metal.Error { message: "attention: batch row range exceeds 32-bit indexing" }
+    }
+    let off: u64 = 0
+    while off < rows {
+        let seg = if rows - off > BATCH_ROWS { BATCH_ROWS } else { rows - off }
+        encode_batch(a, enc, cfg, freq, x, gate, q, k, v, q_norm, k_norm, keys, vals, out, base_pos, first_row + off, seg, true)?
+        off += seg
+    }
+    ()
 }
 
 /// Batched sliding-window prefill for a physical ring cache (window ==
 /// capacity, window <= 2048). Copies overwritten ring slots into backup
 /// buffers first, then prepares all rows and runs the short-window kernel.
 pub fn Attention.run_norm_gate_batch_ring(
+    a: Attention,
+    enc: metal.Encoder,
+    cfg: Config,
+    freq: metal.Buffer,
+    x: metal.Buffer,
+    q: metal.Buffer,
+    k: metal.Buffer,
+    v: metal.Buffer,
+    q_norm: metal.Buffer,
+    k_norm: metal.Buffer,
+    gate: metal.Buffer,
+    keys: metal.Buffer,
+    vals: metal.Buffer,
+    backup_k: metal.Buffer,
+    backup_v: metal.Buffer,
+    out: metal.Buffer,
+    base_pos: u64,
+    rows: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    if rows == 0 || rows > BATCH_ROWS {
+        fail metal.Error { message: "attention: batch row count must be 1..=16" }
+    }
+    a.run_norm_gate_batch_ring_wide(
+        enc, cfg, freq, x, q, k, v, q_norm, k_norm, gate,
+        keys, vals, backup_k, backup_v, out, base_pos, rows,
+    )?
+}
+
+/// Wide batched sliding-window prefill for a physical ring cache. Handles
+/// 1..=256 contiguous rows starting at `base_pos`, splitting into ascending
+/// 16-row slices with buffer offsets and an independent backup per slice so
+/// causal ring state evolves exactly as sequential `run_norm_gate_batch_ring`
+/// calls. Backup buffers need space for min(rows, 16) rows.
+pub fn Attention.run_norm_gate_batch_ring_wide(
     a: Attention,
     enc: metal.Encoder,
     cfg: Config,
@@ -2678,8 +2753,8 @@ pub fn Attention.run_norm_gate_batch_ring(
     if cfg.rope_pairs > 64 {
         fail metal.Error { message: "attention: rope_pairs must be at most 64" }
     }
-    if rows == 0 || rows > BATCH_ROWS {
-        fail metal.Error { message: "attention: batch row count must be 1..=16" }
+    if rows == 0 || rows > MAX_WIDE_ROWS {
+        fail metal.Error { message: "attention: wide batch row count must be 1..=256" }
     }
     if freq.length() < FREQ_BYTES {
         fail metal.Error { message: "attention: freq must be at least FP32 [64] (256 bytes)" }
@@ -2707,7 +2782,8 @@ pub fn Attention.run_norm_gate_batch_ring(
     if vals.length() != cache_bytes {
         fail metal.Error { message: "attention: vals must match the keys cache byte length" }
     }
-    if backup_k.length() < rows * kv_row_bytes || backup_v.length() < rows * kv_row_bytes {
+    let backup_rows = if rows < BATCH_ROWS { rows } else { BATCH_ROWS }
+    if backup_k.length() < backup_rows * kv_row_bytes || backup_v.length() < backup_rows * kv_row_bytes {
         fail metal.Error { message: "attention: backup buffers too small" }
     }
     if base_pos + rows > MAX_CONTEXT {
@@ -2725,26 +2801,6 @@ pub fn Attention.run_norm_gate_batch_ring(
     }
     let group = cfg.q_heads / cfg.kv_heads
     let flags: u32 = 1u32 | 2u32
-    let params: [u32; 12] = [
-        base_pos.to_u32(),
-        cfg.window.to_u32(),
-        cfg.q_heads.to_u32(),
-        cfg.kv_heads.to_u32(),
-        group.to_u32(),
-        cfg.rope_pairs.to_u32(),
-        gate_width.to_u32(),
-        flags,
-        capacity.to_u32(),
-        0u32,
-        0u32,
-        rows.to_u32(),
-    ]
-    let bparams: [u32; 4] = [
-        base_pos.to_u32(),
-        capacity.to_u32(),
-        cfg.kv_heads.to_u32(),
-        rows.to_u32(),
-    ]
 
     enc.use_buffer(x, .Read)?
     enc.use_buffer(q, .ReadWrite)?
@@ -2759,40 +2815,71 @@ pub fn Attention.run_norm_gate_batch_ring(
     enc.use_buffer(backup_k, .ReadWrite)?
     enc.use_buffer(backup_v, .ReadWrite)?
     enc.use_buffer(out, .Write)?
-    enc.memory_barrier(.Buffers)?
 
-    enc.set_pipeline(a.backup_pipe)?
-    enc.set_buffer(0, keys, 0)?
-    enc.set_buffer(1, vals, 0)?
-    enc.set_buffer(2, backup_k, 0)?
-    enc.set_buffer(3, backup_v, 0)?
-    enc.set_u32s(4, bparams)?
-    enc.dispatch_threads(rows * cfg.kv_heads * 32, 1, 1, 64, 1, 1)?
-    enc.memory_barrier(.Buffers)?
+    let done: u64 = 0
+    while done < rows {
+        let seg = if rows - done > BATCH_ROWS { BATCH_ROWS } else { rows - done }
+        let slice_base = base_pos + done
+        let x_off = done * gate_width * 4
+        let q_off = done * q_row_bytes
+        let kv_off = done * kv_row_bytes
+        let out_off = done * q_row_bytes
+        let params: [u32; 12] = [
+            slice_base.to_u32(),
+            cfg.window.to_u32(),
+            cfg.q_heads.to_u32(),
+            cfg.kv_heads.to_u32(),
+            group.to_u32(),
+            cfg.rope_pairs.to_u32(),
+            gate_width.to_u32(),
+            flags,
+            capacity.to_u32(),
+            0u32,
+            0u32,
+            seg.to_u32(),
+        ]
+        let bparams: [u32; 4] = [
+            slice_base.to_u32(),
+            capacity.to_u32(),
+            cfg.kv_heads.to_u32(),
+            seg.to_u32(),
+        ]
+        enc.memory_barrier(.Buffers)?
+        enc.set_pipeline(a.backup_pipe)?
+        enc.set_buffer(0, keys, 0)?
+        enc.set_buffer(1, vals, 0)?
+        enc.set_buffer(2, backup_k, 0)?
+        enc.set_buffer(3, backup_v, 0)?
+        enc.set_u32s(4, bparams)?
+        enc.dispatch_threads(seg * cfg.kv_heads * 32, 1, 1, 64, 1, 1)?
+        enc.memory_barrier(.Buffers)?
 
-    enc.set_pipeline(a.prepare_batch_pipe)?
-    enc.set_buffer(0, q, 0)?
-    enc.set_buffer(1, k, 0)?
-    enc.set_buffer(2, v, 0)?
-    enc.set_buffer(3, q_norm, 0)?
-    enc.set_buffer(4, k_norm, 0)?
-    enc.set_buffer(5, keys, 0)?
-    enc.set_buffer(6, vals, 0)?
-    enc.set_buffer(7, freq, 0)?
-    enc.set_u32s(8, params)?
-    enc.dispatch_threads(rows * (cfg.q_heads + cfg.kv_heads) * PREPARE_THREADS, 1, 1, PREPARE_THREADS, 1, 1)?
-    enc.memory_barrier(.Buffers)?
+        enc.set_pipeline(a.prepare_batch_pipe)?
+        enc.set_buffer(0, q, q_off)?
+        enc.set_buffer(1, k, kv_off)?
+        enc.set_buffer(2, v, kv_off)?
+        enc.set_buffer(3, q_norm, 0)?
+        enc.set_buffer(4, k_norm, 0)?
+        enc.set_buffer(5, keys, 0)?
+        enc.set_buffer(6, vals, 0)?
+        enc.set_buffer(7, freq, 0)?
+        enc.set_u32s(8, params)?
+        enc.dispatch_threads(seg * (cfg.q_heads + cfg.kv_heads) * PREPARE_THREADS, 1, 1, PREPARE_THREADS, 1, 1)?
+        enc.memory_barrier(.Buffers)?
 
-    enc.set_pipeline(a.ring_batch_pipe)?
-    enc.set_buffer(0, x, 0)?
-    enc.set_buffer(1, q, 0)?
-    enc.set_buffer(2, gate, 0)?
-    enc.set_buffer(3, keys, 0)?
-    enc.set_buffer(4, vals, 0)?
-    enc.set_buffer(5, out, 0)?
-    enc.set_buffer(6, backup_k, 0)?
-    enc.set_buffer(7, backup_v, 0)?
-    enc.set_u32s(8, params)?
-    enc.dispatch_threads(rows * cfg.q_heads * ATTENTION_THREADS, 1, 1, ATTENTION_THREADS, 1, 1)?
+        enc.set_pipeline(a.ring_batch_pipe)?
+        enc.set_buffer(0, x, x_off)?
+        enc.set_buffer(1, q, q_off)?
+        enc.set_buffer(2, gate, 0)?
+        enc.set_buffer(3, keys, 0)?
+        enc.set_buffer(4, vals, 0)?
+        enc.set_buffer(5, out, out_off)?
+        enc.set_buffer(6, backup_k, 0)?
+        enc.set_buffer(7, backup_v, 0)?
+        enc.set_u32s(8, params)?
+        enc.dispatch_threads(seg * cfg.q_heads * ATTENTION_THREADS, 1, 1, ATTENTION_THREADS, 1, 1)?
+        done += seg
+    }
+    enc.memory_barrier(.Buffers)?
     ()
 }

@@ -172,6 +172,15 @@ Both return no value and append their dispatches and buffer barriers to `enc`.
 Rows are independent apart from causal visibility of earlier rows; validate
 the result against per-row `run_norm_gate_row` calls when integrating.
 
+For wider prefill chunks, `Attention.run_norm_gate_batch_wide` accepts
+`rows` in `1..=256` and splits them into ascending 16-row slices through the
+`first_row` buffer index (MPP remains available on 16-row slices), and
+`Attention.run_norm_gate_batch_ring_wide` accepts `rows` in `1..=256`,
+binding each 16-row slice at buffer offsets with its own ring backup slice and
+adjusted absolute base position. `run_norm_gate_batch_ring_wide` needs backup
+buffers for `min(rows, 16)` rows. The 16-row entry points keep their original
+validation and results unchanged.
+
 ### Optional MPP/TensorOps full-attention batch (Apple M5, macOS 26.3+)
 
 When the optional MPP pipeline is available, `run_norm_gate_batch` (unbounded
@@ -284,7 +293,7 @@ entry point also requires `window` in `1..=2048`, a cache capacity equal to
 
 ## Tests
 
-`attention/attention_tests.blood` runs 19 GPU tests and compares results and
+`attention/attention_tests.blood` runs 22 GPU tests and compares results and
 cache rows against an independent CPU reference (including BF16 norm weights, F16 gate decoding,
 RoPE cos/sin at absolute positions, causal softmax, GQA groups, window start,
 ring modulo addressing, and sigmoid gate). Run the test process under the
