@@ -1,0 +1,18 @@
+Package {
+    name: "attention"
+    src: "."
+    caps: []
+    test_caps: []
+    ffi: Ffi { symbols: ["bm_*"] }
+    deps: [
+        Dep {
+            name: "metal"
+            source: .Git { url: "https://github.com/0xZKnw/blood-metal.git", rev: "bea2805845553347b49a84c7d8587ea07be5619a", path: "metal" }
+            allow_ffi: true
+        }
+    ]
+    batches: [
+        Batch { name: "attention", include: ["attention/*.blood"], exclude: ["attention/*_tests.blood"] }
+        Batch { name: "tests", marks: [.Test, .Leaf], include: ["attention/*_tests.blood"] }
+    ]
+}

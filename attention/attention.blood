@@ -1,0 +1,620 @@
+/// Single-token incremental causal attention with GQA on Apple Metal.
+///
+/// This is a reusable, model-agnostic library built around a specialized
+/// 128-wide head kernel. A caller owns the FP32 key/value cache and calls
+/// `run` once per token position. The two compute dispatches appended to the
+/// caller's encoder are:
+///
+///   1. optional per-head RMSNorm (eps 1e-5, raw BF16 scales) and half-split
+///      RoPE of Q and K in place, followed by appending rotated K and raw V to
+///      row `pos` of the cache;
+///   2. causal scaled dot-product attention with grouped-query sharing,
+///      optional sliding window, and optional per-head sigmoid output gate
+///      computed from an FP32 input vector and raw F16 gate weights.
+///
+/// The 128-wide kernel keeps the exact reduction order of the reference
+/// kernel it was extracted from: 8 warps (256 threads) per query head,
+/// float4 dot products
+/// reduced by `simd_sum`, stable softmax with `precise::exp`, V accumulated
+/// per warp in key order and summed across warps in warp order. Configuring
+/// its parameters does not reorder any floating-point reductions.
+///
+/// Context capacity is limited to 2048 tokens because the softmax scores live
+/// in a fixed 2048-float threadgroup array.
+namespace attention
+
+const MAX_CONTEXT: u64 = 2048
+const HEAD_DIM: u64 = 128
+const FREQ_BYTES: u64 = 256
+const NORM_BYTES: u64 = 256
+const PREPARE_THREADS: u64 = 64
+const ATTENTION_THREADS: u64 = 256
+
+const ATTENTION_MSL: str = """
+#include <metal_stdlib>
+using namespace metal;
+
+// Raw BF16 is the upper half of an IEEE FP32 word.
+inline float attention_bf16_to_f32(ushort bits) {
+    return as_type<float>(uint(bits) << 16);
+}
+
+// Stage 1: one 64-thread group per query head and per KV head.
+// Each thread owns split-half pair (tid, tid + 64): normalize both channels
+// when enabled, rotate if the pair is active, and write Q/K in place. K groups
+// also append rotated K and raw V to row `pos` of the caller-owned cache.
+//
+// params: [0] pos, [1] window, [2] q_heads, [3] kv_heads, [4] group,
+//         [5] rope_pairs, [6] gate_width, [7] flags (bit0 norm, bit1 gate)
+kernel void attention_qk_prepare_128(
+    device float* q [[buffer(0)]],
+    device float* k [[buffer(1)]],
+    device const float* v [[buffer(2)]],
+    device const ushort* q_norm [[buffer(3)]],
+    device const ushort* k_norm [[buffer(4)]],
+    device float* keys [[buffer(5)]],
+    device float* vals [[buffer(6)]],
+    device const float* inv_freq [[buffer(7)]],
+    constant uint* params [[buffer(8)]],
+    uint head_block [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    const uint lane = tid & 31u;
+    const uint warp = tid >> 5u;
+    threadgroup float warp_sum[2];
+
+    const uint pos = params[0];
+    const uint q_heads = params[2];
+    const uint kv_heads = params[3];
+    const uint rope_pairs = params[5];
+    const uint norm = params[7] & 1u;
+
+    const bool is_q = head_block < q_heads;
+    const uint head = is_q ? head_block : head_block - q_heads;
+    const uint base = head * 128u;
+    device float* dst = is_q ? q : k;
+    device const ushort* norm_bits = is_q ? q_norm : k_norm;
+
+    // Read before any write so the in-place update has no cross-thread hazard.
+    const float raw_lo = dst[base + tid];
+    const float raw_hi = dst[base + 64u + tid];
+    float a = raw_lo;
+    float b = raw_hi;
+    float sum = simd_sum(raw_lo * raw_lo + raw_hi * raw_hi);
+    if (lane == 0u) {
+        warp_sum[warp] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (norm != 0u) {
+        const float inv_rms = metal::precise::rsqrt(
+            (warp_sum[0] + warp_sum[1]) * (1.0f / 128.0f) + 1.0e-5f);
+        a = (raw_lo * inv_rms) * attention_bf16_to_f32(norm_bits[tid]);
+        b = (raw_hi * inv_rms) * attention_bf16_to_f32(norm_bits[64u + tid]);
+    }
+
+    float lo = a;
+    float hi = b;
+    if (tid < rope_pairs) {
+        const float freq = inv_freq[tid];
+        const float angle = float(pos) * freq;
+        const float c = metal::precise::cos(angle);
+        const float s = metal::precise::sin(angle);
+        lo = a * c - b * s;
+        hi = b * c + a * s;
+    }
+
+    dst[base + tid] = lo;
+    dst[base + 64u + tid] = hi;
+    if (!is_q) {
+        const uint cache_base = pos * kv_heads * 128u + head * 128u;
+        keys[cache_base + tid] = lo;
+        keys[cache_base + 64u + tid] = hi;
+        vals[cache_base + tid] = v[base + tid];
+        vals[cache_base + 64u + tid] = v[base + 64u + tid];
+    }
+}
+
+// Stage 2: one 256-thread (8 SIMD-group) block per query head.
+// params: [0] pos, [1] window, [2] q_heads, [3] kv_heads, [4] group,
+//         [5] rope_pairs, [6] gate_width, [7] flags (bit0 norm, bit1 gate)
+kernel void attention_causal_128(
+    device const float* x [[buffer(0)]],
+    device const float* q [[buffer(1)]],
+    device const half* gate [[buffer(2)]],
+    device const float* keys [[buffer(3)]],
+    device const float* vals [[buffer(4)]],
+    device float* out [[buffer(5)]],
+    constant uint* params [[buffer(6)]],
+    uint head [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    const uint lane = tid & 31u;
+    const uint warp = tid >> 5u;
+    const uint pos = params[0];
+    const uint window = params[1];
+    const uint kv_heads = params[3];
+    const uint group = params[4];
+    const uint gate_width = params[6];
+    const bool has_gate = (params[7] & 2u) != 0u;
+    const uint kv_head = head / group;
+    // A nonzero window includes the query: keep keys s with pos - s < window.
+    const uint start = (window != 0u && pos + 1u > window) ? (pos + 1u - window) : 0u;
+    const uint count = pos + 1u - start;
+
+    threadgroup float scores[2048];
+    threadgroup float4 partial[8][32];
+    threadgroup float warp_red[8];
+    threadgroup float gate_parts[8];
+    threadgroup float shared_max = 0.0f;
+    threadgroup float shared_inv = 0.0f;
+
+    // Gate logit for this query head: x dot raw-F16 gate_weight[head][*].
+    float gate_sum = 0.0f;
+    if (has_gate) {
+        device const half* gate_row = gate + head * gate_width;
+        for (uint k = tid; k < gate_width; k += 256u) {
+            gate_sum += x[k] * float(gate_row[k]);
+        }
+        gate_sum = simd_sum(gate_sum);
+        if (lane == 0u) {
+            gate_parts[warp] = gate_sum;
+        }
+    }
+
+    device const float4* q4 = reinterpret_cast<device const float4*>(q);
+    device const float4* keys4 = reinterpret_cast<device const float4*>(keys);
+    device const float4* vals4 = reinterpret_cast<device const float4*>(vals);
+    device float4* out4 = reinterpret_cast<device float4*>(out);
+
+    const float4 qv = q4[head * 32u + lane];
+    for (uint t = start + warp; t <= pos; t += 8u) {
+        const uint idx = t * (kv_heads * 32u) + kv_head * 32u + lane;
+        const float4 kv = keys4[idx];
+        const float dot = qv.x * kv.x + qv.y * kv.y + qv.z * kv.z + qv.w * kv.w;
+        const float score = simd_sum(dot) * 0.08838834764831845f;
+        if (lane == 0u) {
+            scores[t - start] = score;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float local_max = -INFINITY;
+    for (uint i = tid; i < count; i += 256u) {
+        local_max = fmax(local_max, scores[i]);
+    }
+    local_max = simd_max(local_max);
+    if (lane == 0u) {
+        warp_red[warp] = local_max;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (warp == 0u) {
+        const float part = (lane < 8u) ? warp_red[lane] : -INFINITY;
+        const float row_max = simd_max(part);
+        if (lane == 0u) {
+            shared_max = row_max;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float row_max = shared_max;
+
+    float local_sum = 0.0f;
+    for (uint i = tid; i < count; i += 256u) {
+        const float e = metal::precise::exp(scores[i] - row_max);
+        scores[i] = e;
+        local_sum += e;
+    }
+    local_sum = simd_sum(local_sum);
+    if (lane == 0u) {
+        warp_red[warp] = local_sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (warp == 0u) {
+        const float part = (lane < 8u) ? warp_red[lane] : 0.0f;
+        const float row_sum = simd_sum(part);
+        if (lane == 0u) {
+            shared_inv = 1.0f / row_sum;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const float inv_sum = shared_inv;
+
+    float4 acc = float4(0.0f);
+    for (uint t = start + warp; t <= pos; t += 8u) {
+        const float weight = scores[t - start] * inv_sum;
+        const uint idx = t * (kv_heads * 32u) + kv_head * 32u + lane;
+        acc += weight * vals4[idx];
+    }
+    partial[warp][lane] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (warp == 0u) {
+        float4 total = float4(0.0f);
+        for (uint w = 0u; w < 8u; ++w) {
+            total += partial[w][lane];
+        }
+        float gate_scale = 1.0f;
+        if (has_gate) {
+            const float gp = (lane < 8u) ? gate_parts[lane] : 0.0f;
+            const float gate_logit = simd_sum(gp);
+            if (gate_logit >= 0.0f) {
+                gate_scale = 1.0f / (1.0f + metal::precise::exp(-gate_logit));
+            } else {
+                const float e = metal::precise::exp(gate_logit);
+                gate_scale = e / (1.0f + e);
+            }
+        }
+        out4[head * 32u + lane] = total * gate_scale;
+    }
+}
+"""
+
+/// Attention shape, mask and RoPE selection for one call.
+///
+/// - `q_heads` must be a positive multiple of the positive `kv_heads`;
+///   contiguous query heads `group*k .. group*k+group-1` share KV head `k`.
+/// - `window = 0` means unbounded causal attention; otherwise keys with
+///   `pos - key < window` are kept, including the query position itself.
+/// - `rope_pairs` is how many leading split-half pairs (out of 64) rotate;
+///   the rest stay unchanged. Frequencies come from the `freq` buffer.
+@derive(Copy, Eq, Show)
+pub struct Config {
+    pub q_heads: u64,
+    pub kv_heads: u64,
+    pub window: u64 = 0,
+    pub rope_pairs: u64 = 0,
+}
+
+/// Compiled 128-wide prepare and attention compute pipelines.
+pub struct Attention {
+    library: metal.Library,
+    prepare_fn: metal.Function,
+    prepare_pipe: metal.Pipeline,
+    attention_fn: metal.Function,
+    attention_pipe: metal.Pipeline,
+}
+
+/// Compile the MSL library and both compute pipelines on `dev`.
+pub fn Attention.new(dev: metal.Device) -> Attention needs { metal.MetalSys } fails { metal.Error } {
+    let library = dev.new_library(ATTENTION_MSL)?
+    errdefer library.close()
+    let prepare_fn = library.new_function("attention_qk_prepare_128")?
+    errdefer prepare_fn.close()
+    let prepare_pipe = dev.new_pipeline(prepare_fn)?
+    errdefer prepare_pipe.close()
+    let attention_fn = library.new_function("attention_causal_128")?
+    errdefer attention_fn.close()
+    let attention_pipe = dev.new_pipeline(attention_fn)?
+    errdefer attention_pipe.close()
+
+    if prepare_pipe.thread_execution_width() != 32u64 || attention_pipe.thread_execution_width() != 32u64 {
+        fail metal.Error { message: "attention: pipelines must have 32-lane SIMD groups" }
+    }
+    if prepare_pipe.max_threads() < PREPARE_THREADS || attention_pipe.max_threads() < ATTENTION_THREADS {
+        fail metal.Error { message: "attention: pipeline threadgroup limit is below the required shape" }
+    }
+    Attention { library, prepare_fn, prepare_pipe, attention_fn, attention_pipe }
+}
+
+/// Release both pipelines, both functions, and the shader library.
+pub fn Attention.close(move a: Attention) needs { metal.MetalSys } {
+    metal.Pipeline.close(move a.attention_pipe)
+    metal.Function.close(move a.attention_fn)
+    metal.Pipeline.close(move a.prepare_pipe)
+    metal.Function.close(move a.prepare_fn)
+    metal.Library.close(move a.library)
+}
+
+priv fn checked_row_offset(row: u64, width: u64, length: u64, what: str) -> u64 fails { metal.Error } {
+    let offset = try {
+        std.u64.checked_mul(row, width)?
+    } catch {
+        std.Overflow { .. } => fail metal.Error { message: "attention: row offset overflows for $what" },
+    }
+    let end = try {
+        std.u64.checked_add(offset, width)?
+    } catch {
+        std.Overflow { .. } => fail metal.Error { message: "attention: row offset overflows for $what" },
+    }
+    if end > length {
+        fail metal.Error { message: "attention: $what buffer is too small for the requested row" }
+    }
+    offset
+}
+
+priv fn encode(
+    a: Attention,
+    enc: metal.Encoder,
+    cfg: Config,
+    freq: metal.Buffer,
+    x: metal.Buffer,
+    gate: metal.Buffer,
+    q: metal.Buffer,
+    k: metal.Buffer,
+    v: metal.Buffer,
+    q_norm: metal.Buffer,
+    k_norm: metal.Buffer,
+    keys: metal.Buffer,
+    vals: metal.Buffer,
+    out: metal.Buffer,
+    pos: u64,
+    row: u64,
+    norm: bool,
+    use_gate: bool,
+) needs { metal.MetalSys } fails { metal.Error } {
+    if cfg.q_heads == 0 || cfg.kv_heads == 0 || cfg.q_heads % cfg.kv_heads != 0 {
+        fail metal.Error { message: "attention: q_heads and kv_heads must be positive and q_heads must be a multiple of kv_heads" }
+    }
+    if cfg.q_heads > 65535 || cfg.kv_heads > 65535 {
+        fail metal.Error { message: "attention: head counts are too large" }
+    }
+    if cfg.window > MAX_CONTEXT {
+        fail metal.Error { message: "attention: window must be 0 (unbounded) or at most 2048" }
+    }
+    if cfg.rope_pairs > 64 {
+        fail metal.Error { message: "attention: rope_pairs must be at most 64" }
+    }
+    if freq.length() < FREQ_BYTES {
+        fail metal.Error { message: "attention: freq must be at least FP32 [64] (256 bytes)" }
+    }
+
+    let q_row_bytes = cfg.q_heads * HEAD_DIM * 4
+    let kv_row_bytes = cfg.kv_heads * HEAD_DIM * 4
+    let q_offset = checked_row_offset(row, q_row_bytes, q.length(), "q")?
+    let k_offset = checked_row_offset(row, kv_row_bytes, k.length(), "k")?
+    let v_offset = checked_row_offset(row, kv_row_bytes, v.length(), "v")?
+    let out_offset = checked_row_offset(row, q_row_bytes, out.length(), "out")?
+    if norm && (q_norm.length() < NORM_BYTES || k_norm.length() < NORM_BYTES) {
+        fail metal.Error { message: "attention: q_norm and k_norm must be at least raw BF16 [128] (256 bytes)" }
+    }
+
+    let cache_bytes = keys.length()
+    if cache_bytes == 0 || cache_bytes % kv_row_bytes != 0 {
+        fail metal.Error { message: "attention: keys must be FP32 [capacity, kv_heads, 128]" }
+    }
+    let capacity = cache_bytes / kv_row_bytes
+    if capacity > MAX_CONTEXT {
+        fail metal.Error { message: "attention: cache capacity exceeds 2048 tokens" }
+    }
+    if vals.length() != cache_bytes {
+        fail metal.Error { message: "attention: vals must match the keys cache byte length" }
+    }
+    if pos >= capacity {
+        fail metal.Error { message: "attention: pos must be below cache capacity" }
+    }
+
+    let gate_width: u64 = 0
+    let x_offset: u64 = 0
+    if use_gate {
+        let gate_divisor = cfg.q_heads * 2
+        if gate.length() == 0 || gate.length() % gate_divisor != 0 {
+            fail metal.Error { message: "attention: gate must be raw F16 [q_heads, hidden] with hidden > 0" }
+        }
+        gate_width = gate.length() / gate_divisor
+        if gate_width == 0 || gate_width > 4294967295 {
+            fail metal.Error { message: "attention: gate width must be positive and fit 32-bit indexing" }
+        }
+        x_offset = checked_row_offset(row, gate_width * 4, x.length(), "x")?
+    }
+
+    let group = cfg.q_heads / cfg.kv_heads
+    let flags: u32 =
+        (if norm { 1u32 } else { 0u32 }) | (if use_gate { 2u32 } else { 0u32 })
+    let params: [u32; 8] = [
+        pos.to_u32(),
+        cfg.window.to_u32(),
+        cfg.q_heads.to_u32(),
+        cfg.kv_heads.to_u32(),
+        group.to_u32(),
+        cfg.rope_pairs.to_u32(),
+        gate_width.to_u32(),
+        flags,
+    ]
+
+    enc.use_buffer(x, .Read)?
+    enc.use_buffer(q, .ReadWrite)?
+    enc.use_buffer(k, .ReadWrite)?
+    enc.use_buffer(v, .Read)?
+    enc.use_buffer(freq, .Read)?
+    enc.use_buffer(q_norm, .Read)?
+    enc.use_buffer(k_norm, .Read)?
+    enc.use_buffer(gate, .Read)?
+    enc.use_buffer(keys, .ReadWrite)?
+    enc.use_buffer(vals, .ReadWrite)?
+    enc.use_buffer(out, .Write)?
+
+    enc.memory_barrier(.Buffers)?
+    enc.set_pipeline(a.prepare_pipe)?
+    enc.set_buffer(0, q, q_offset)?
+    enc.set_buffer(1, k, k_offset)?
+    enc.set_buffer(2, v, v_offset)?
+    enc.set_buffer(3, q_norm, 0)?
+    enc.set_buffer(4, k_norm, 0)?
+    enc.set_buffer(5, keys, 0)?
+    enc.set_buffer(6, vals, 0)?
+    enc.set_buffer(7, freq, 0)?
+    enc.set_u32s(8, params)?
+    enc.dispatch_threads((cfg.q_heads + cfg.kv_heads) * PREPARE_THREADS, 1, 1, PREPARE_THREADS, 1, 1)?
+    enc.memory_barrier(.Buffers)?
+
+    enc.set_pipeline(a.attention_pipe)?
+    enc.set_buffer(0, x, x_offset)?
+    enc.set_buffer(1, q, q_offset)?
+    enc.set_buffer(2, gate, 0)?
+    enc.set_buffer(3, keys, 0)?
+    enc.set_buffer(4, vals, 0)?
+    enc.set_buffer(5, out, out_offset)?
+    enc.set_u32s(6, params)?
+    enc.dispatch_threads(cfg.q_heads * ATTENTION_THREADS, 1, 1, ATTENTION_THREADS, 1, 1)?
+    enc.memory_barrier(.Buffers)?
+    ()
+}
+
+/// Encode causal GQA attention for one row of contiguous batched FP32 buffers,
+/// without norm or gate.
+///
+/// `row` is the 0-based row selected in `q`, `k`, `v`, and `out`; each row has
+/// its own width (`q`/`out`: [q_heads, 128], `k`/`v`: [kv_heads, 128]).
+/// Buffers may contain additional rows. Each selected row is bound at its byte
+/// offset; other rows and the cache rows are untouched. `keys`/`vals` remain
+/// shared FP32 caches with rows [kv_heads, 128] and at most 2048 rows. `out`
+/// writes only the selected row. `freq` is FP32 [64] inverse frequencies.
+/// `q`/`k` are rotated in place in the selected row and cache row `pos` is
+/// written before attention reads the cache.
+pub fn Attention.run_row(
+    a: Attention,
+    enc: metal.Encoder,
+    cfg: Config,
+    freq: metal.Buffer,
+    q: metal.Buffer,
+    k: metal.Buffer,
+    v: metal.Buffer,
+    keys: metal.Buffer,
+    vals: metal.Buffer,
+    out: metal.Buffer,
+    pos: u64,
+    row: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    encode(a, enc, cfg, freq, q, q, q, k, v, q, q, keys, vals, out, pos, row, false, false)?
+}
+
+/// As `run_row`, with only row 0 selected.
+pub fn Attention.run(
+    a: Attention,
+    enc: metal.Encoder,
+    cfg: Config,
+    freq: metal.Buffer,
+    q: metal.Buffer,
+    k: metal.Buffer,
+    v: metal.Buffer,
+    keys: metal.Buffer,
+    vals: metal.Buffer,
+    out: metal.Buffer,
+    pos: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    a.run_row(enc, cfg, freq, q, k, v, keys, vals, out, pos, 0)?
+}
+
+/// As `run_row`, plus per-head RMSNorm of Q/K with raw BF16 scales
+/// `q_norm`/`k_norm` [128] and epsilon 1e-5.
+pub fn Attention.run_norm_row(
+    a: Attention,
+    enc: metal.Encoder,
+    cfg: Config,
+    freq: metal.Buffer,
+    q: metal.Buffer,
+    k: metal.Buffer,
+    v: metal.Buffer,
+    q_norm: metal.Buffer,
+    k_norm: metal.Buffer,
+    keys: metal.Buffer,
+    vals: metal.Buffer,
+    out: metal.Buffer,
+    pos: u64,
+    row: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    encode(a, enc, cfg, freq, q, q, q, k, v, q_norm, k_norm, keys, vals, out, pos, row, true, false)?
+}
+
+/// As `run_norm_row`, with only row 0 selected.
+pub fn Attention.run_norm(
+    a: Attention,
+    enc: metal.Encoder,
+    cfg: Config,
+    freq: metal.Buffer,
+    q: metal.Buffer,
+    k: metal.Buffer,
+    v: metal.Buffer,
+    q_norm: metal.Buffer,
+    k_norm: metal.Buffer,
+    keys: metal.Buffer,
+    vals: metal.Buffer,
+    out: metal.Buffer,
+    pos: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    a.run_norm_row(enc, cfg, freq, q, k, v, q_norm, k_norm, keys, vals, out, pos, 0)?
+}
+
+/// As `run_row`, plus a per-head sigmoid gate `sigmoid(x . gate[head])`
+/// where `x` is batched FP32 [batch, hidden] and `gate` is raw F16
+/// [q_heads, hidden] shared across rows.
+pub fn Attention.run_gate_row(
+    a: Attention,
+    enc: metal.Encoder,
+    cfg: Config,
+    freq: metal.Buffer,
+    x: metal.Buffer,
+    q: metal.Buffer,
+    k: metal.Buffer,
+    v: metal.Buffer,
+    gate: metal.Buffer,
+    keys: metal.Buffer,
+    vals: metal.Buffer,
+    out: metal.Buffer,
+    pos: u64,
+    row: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    encode(a, enc, cfg, freq, x, gate, q, k, v, q, q, keys, vals, out, pos, row, false, true)?
+}
+
+/// As `run_gate_row`, with only row 0 selected.
+pub fn Attention.run_gate(
+    a: Attention,
+    enc: metal.Encoder,
+    cfg: Config,
+    freq: metal.Buffer,
+    x: metal.Buffer,
+    q: metal.Buffer,
+    k: metal.Buffer,
+    v: metal.Buffer,
+    gate: metal.Buffer,
+    keys: metal.Buffer,
+    vals: metal.Buffer,
+    out: metal.Buffer,
+    pos: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    a.run_gate_row(enc, cfg, freq, x, q, k, v, gate, keys, vals, out, pos, 0)?
+}
+
+/// As `run_row`, plus both per-head RMSNorm and the per-head sigmoid gate.
+/// All referenced buffer ranges must be distinct and non-overlapping.
+pub fn Attention.run_norm_gate_row(
+    a: Attention,
+    enc: metal.Encoder,
+    cfg: Config,
+    freq: metal.Buffer,
+    x: metal.Buffer,
+    q: metal.Buffer,
+    k: metal.Buffer,
+    v: metal.Buffer,
+    q_norm: metal.Buffer,
+    k_norm: metal.Buffer,
+    gate: metal.Buffer,
+    keys: metal.Buffer,
+    vals: metal.Buffer,
+    out: metal.Buffer,
+    pos: u64,
+    row: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    encode(a, enc, cfg, freq, x, gate, q, k, v, q_norm, k_norm, keys, vals, out, pos, row, true, true)?
+}
+
+/// As `run_norm_gate_row`, with only row 0 selected.
+pub fn Attention.run_norm_gate(
+    a: Attention,
+    enc: metal.Encoder,
+    cfg: Config,
+    freq: metal.Buffer,
+    x: metal.Buffer,
+    q: metal.Buffer,
+    k: metal.Buffer,
+    v: metal.Buffer,
+    q_norm: metal.Buffer,
+    k_norm: metal.Buffer,
+    gate: metal.Buffer,
+    keys: metal.Buffer,
+    vals: metal.Buffer,
+    out: metal.Buffer,
+    pos: u64,
+) needs { metal.MetalSys } fails { metal.Error } {
+    a.run_norm_gate_row(enc, cfg, freq, x, q, k, v, q_norm, k_norm, gate, keys, vals, out, pos, 0)?
+}
