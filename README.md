@@ -1,6 +1,6 @@
 # blood-attention
 
-Reusable single-token incremental causal attention with grouped-query attention
+Reusable incremental and prefill causal attention with grouped-query attention
 (GQA) on Apple Metal for [Blood](https://github.com/anomalyco/blood) 0.0.19.
 The package is `attention` and the namespace is `attention`.
 
@@ -24,11 +24,11 @@ with the same 8-warp deterministic order and writes a compact partial to a
 preallocated scratch buffer. A second 256-thread block per query head combines
 the partials in ascending split order using stable FP32 rescaling
 (`precise::exp(m - global_max)`), normalizes once, and applies the optional
-gate. The scratch is a bounded fixed-size buffer (`16 * 128 * 132 * 4 =
-1,081,344` bytes, about 1.03 MiB) allocated once by `Attention.new`; there are
-no per-step allocations. Query-head counts above 16 fall back to the
-deterministic sequential tiled kernel for active windows above 8192 (correct,
-but slower).
+gate. The scratch is a bounded fixed-size buffer allocated once by
+`Attention.new` for up to 16 batch rows (`16 * 1,081,344 = 17,301,504` bytes,
+about 16.5 MiB); there are no per-step allocations. Query-head counts above 16
+fall back to the deterministic sequential tiled kernel for active windows
+above 8192 (correct, but slower).
 
 Sliding layers can use a minimal physical KV ring. When `window > 0` and the
 cache capacity equals `window`, the cache is addressed modulo `capacity` for
@@ -134,8 +134,32 @@ a `*_row` variant taking a final 0-based `row: u64`:
 | `Attention.run_row` | `Attention.run_norm_row` | `Attention.run_gate_row` | `Attention.run_norm_gate_row` |
 
 The non-row functions call the corresponding `*_row` function with `row = 0`.
-The public entry points and argument lists are unchanged from the 8192-token
-version.
+The single-row entry points and argument lists are unchanged from the
+8192-token version.
+
+Two batched prefill entry points process `rows` in `1..=16` contiguous token
+positions in shared dispatches while preserving the single-row arithmetic and
+reduction order for each row:
+
+- `Attention.run_norm_gate_batch(enc, cfg, freq, x, gate, q, k, v, q_norm,
+  k_norm, keys, vals, out, base_pos, first_row, rows)?` requires unbounded
+  attention (`cfg.window == 0`). Buffers contain `rows` contiguous rows
+  starting at `first_row` for `q/k/v/out`, and absolute positions are
+  `base_pos + first_row .. base_pos + first_row + rows - 1`. It batches Q/K
+  norm+RoPE+cache writes and the full-attention kernel across the fast, medium
+  and split KV ranges. The non-ring cache must have capacity at least
+  `base_pos + first_row + rows`.
+- `Attention.run_norm_gate_batch_ring(enc, cfg, freq, x, gate, q, k, v, q_norm,
+  k_norm, keys, vals, backup_k, backup_v, out, base_pos, rows)?` requires a
+  physical ring (`cfg.window` in `1..=2048`, cache capacity equal to
+  `cfg.window`). It first copies overwritten ring rows into `backup_k` and
+  `backup_v` (each at least `rows * kv_heads * 128 * 4` bytes), then batches
+  Q/K preparation and short-window attention. `q/k/v/out` hold `rows` rows
+  starting at row 0 and positions start at `base_pos`.
+
+Both return no value and append their dispatches and buffer barriers to `enc`.
+Rows are independent apart from causal visibility of earlier rows; validate
+the result against per-row `run_norm_gate_row` calls when integrating.
 
 Common arguments:
 
@@ -215,19 +239,21 @@ The library validates before binding: positive head counts with
 262144, `rope_pairs <= 64`, minimum buffer lengths, cache row
 alignment/capacity (at most 262144 rows)/equal lengths, `pos < 262144`,
 non-ring `pos < capacity` (ring mode allows `pos >= capacity` when
-`window > 0` and `capacity == window`), positive gate width, and checked row
-offsets (bounds and `u64` overflow). Errors are returned as `metal.Error`.
+`window > 0` and `capacity == window`), batched rows in `1..=16`, positive gate
+width, and checked row offsets (bounds and `u64` overflow). The batched ring
+entry point also requires `window` in `1..=2048`, a cache capacity equal to
+`window`, and adequately sized backup buffers. Errors are returned as
+`metal.Error`.
 
 ## Tests
 
-`attention/attention_tests.blood` compares GPU results and cache rows against an
-independent CPU reference (including BF16 norm weights, F16 gate decoding,
+`attention/attention_tests.blood` runs 17 GPU tests and compares results and
+cache rows against an independent CPU reference (including BF16 norm weights, F16 gate decoding,
 RoPE cos/sin at absolute positions, causal softmax, GQA groups, window start,
 ring modulo addressing, and sigmoid gate). Run the test process under the
 same exclusive GPU lock as other workloads on a shared machine.
 Peak test memory stays below 3 GiB (the largest full-context case
 uses 128 MiB key and value buffers plus matching host references).
-
 Cases cover:
 
 - general GQA (4 Q / 2 KV) with window 5, 3 rotating RoPE pairs, 12 token
@@ -269,6 +295,15 @@ Cases cover:
 - rejection of `window = 262145`, cache capacity 262145, and out-of-range
   `pos = 262144` (including in ring mode), plus acceptance of
   `window = 262144` and ring mode at `pos = 262143` with a 256-row cache;
+- batched full-attention `run_norm_gate_batch` on partial and full 1..16-row
+  ranges, checked bit-for-bit against equivalent sequential
+  `run_norm_gate_row` calls (including x/q/k/v/out buffers, caches and
+  untouched rows);
+- batched ring `run_norm_gate_batch_ring` across wraparound and partial lots,
+  checking cache backup, untouched slots and bit-for-bit parity with
+  sequential rows;
+- rejection of invalid batched rows (0 and 17), short buffers, overflowed
+  position/capacity and window/ring mismatches;
 - preserved short-context cases (general GQA and the 128-wide LFM3-shaped
   paths) whose CPU comparisons guard the unchanged fast-path reduction order.
 
