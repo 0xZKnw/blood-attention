@@ -1587,6 +1587,199 @@ pub struct Config {
     pub rope_pairs: u64 = 0,
 }
 
+
+// ------------------- MPP (TensorOps) full-attention prefill ----------------
+// One 256-thread block per query head processes all 16 prefill rows of the
+// batch together: Q@K^T and P@V run on M5 TensorOps (matmul2d) in 16x128
+// tiles, with online softmax over key tiles of 128 in FP32. Requires a
+// cache padded to whole 128-key tiles (caller checks bounds).
+const MPP_ATTENTION_MSL: str = """
+#include <metal_stdlib>
+#include <metal_tensor>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+using namespace mpp::tensor_ops;
+
+kernel void attention_mpp_full_batch(
+    device const float* x [[buffer(0)]],
+    device const float* q [[buffer(1)]],
+    device const half* gate [[buffer(2)]],
+    device const float* keys [[buffer(3)]],
+    device const float* vals [[buffer(4)]],
+    device float* out [[buffer(5)]],
+    constant uint* params [[buffer(6)]],
+    uint head [[threadgroup_position_in_grid]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    const uint lane = tid & 31u;
+    const uint sg = tid >> 5u;
+    const uint base_pos = params[0];
+    const uint q_heads = params[2];
+    const uint kv_heads = params[3];
+    const uint group = params[4];
+    const uint gate_width = params[6];
+    const bool has_gate = (params[7] & 2u) != 0u;
+    const uint first_row = params[10];
+    const uint row_count = params[11];
+    const uint pos0 = base_pos + first_row;
+    const uint max_key = pos0 + row_count - 1u;
+    const uint kv_head = head / group;
+    const uint kv_stride = kv_heads * 128u;
+    const uint q_stride = q_heads * 128u;
+    const uint kv_base = kv_head * 128u;
+    constexpr ushort M = 16u, N = 128u, D = 128u, TileK = 64u;
+
+    threadgroup float scores_storage[M * N];
+    threadgroup float row_max[M];
+    threadgroup float row_sum[M];
+    threadgroup float prev_scale[M];
+    threadgroup float gate_scale[M];
+    threadgroup float inv_sum[M];
+
+    for (uint r = tid; r < M; r += 256u) {
+        row_max[r] = -INFINITY;
+        row_sum[r] = 0.0f;
+        prev_scale[r] = 1.0f;
+        gate_scale[r] = 1.0f;
+        inv_sum[r] = 0.0f;
+    }
+    if (has_gate) {
+        for (uint r = sg; r < row_count; r += 8u) {
+            device const float* xr = x + ulong(first_row + r) * gate_width;
+            device const half* gr = gate + ulong(head) * gate_width;
+            float s = 0.0f;
+            for (uint k = lane; k < gate_width; k += 32u) {
+                s += xr[k] * float(gr[k]);
+            }
+            float gl = simd_sum(s);
+            if (lane == 0u) {
+                gate_scale[r] = gl >= 0.0f
+                    ? 1.0f / (1.0f + metal::precise::exp(-gl))
+                    : (metal::precise::exp(gl) / (1.0f + metal::precise::exp(gl)));
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    auto qt = tensor(const_cast<device float*>(q + ulong(first_row) * q_stride + ulong(head) * 128u),
+                     dextents<int, 2>{int(D), int(M)},
+                     array<int, 2>{1, int(q_stride)});
+    constexpr auto qk_desc = matmul2d_descriptor(M, N, TileK, false, true, false);
+    matmul2d<qk_desc, execution_simdgroups<8>> qk;
+    auto q0 = qt.slice<TileK, M>(0, 0);
+
+    auto pt = tensor(scores_storage, dextents<int, 2>{int(N), int(M)},
+                     array<int, 2>{1, int(N)});
+    constexpr auto pv_desc = matmul2d_descriptor(M, D, TileK, false, false, false);
+    matmul2d<pv_desc, execution_simdgroups<8>> pv;
+    auto p0 = pt.slice<TileK, M>(0, 0);
+
+    auto vfirst = tensor(const_cast<device float*>(vals + kv_base),
+                         dextents<int, 2>{int(D), int(N)},
+                         array<int, 2>{1, int(kv_stride)});
+    auto vfirst0 = vfirst.slice<D, TileK>(0, 0);
+    auto running = pv.get_destination_cooperative_tensor<decltype(p0), decltype(vfirst0), float>();
+    for (ushort i = 0; i < running.get_capacity(); ++i) running[i] = 0.0f;
+
+    const uint n_tiles = (max_key + N) / N;
+    for (uint tile = 0u; tile < n_tiles; ++tile) {
+        const uint t0 = tile * N;
+        auto kt = tensor(const_cast<device float*>(keys + ulong(t0) * kv_stride + kv_base),
+                         dextents<int, 2>{int(D), int(N)},
+                         array<int, 2>{1, int(kv_stride)});
+        auto k0 = kt.slice<TileK, N>(0, 0);
+        auto scores = qk.get_destination_cooperative_tensor<decltype(q0), decltype(k0), float>();
+        for (ushort i = 0; i < scores.get_capacity(); ++i) scores[i] = 0.0f;
+        for (ushort chunk = 0; chunk < D / TileK; ++chunk) {
+            auto qs = qt.slice<TileK, M>(chunk * TileK, 0);
+            auto ks = kt.slice<TileK, N>(chunk * TileK, 0);
+            auto part = qk.get_destination_cooperative_tensor<decltype(qs), decltype(ks), float>();
+            qk.run(qs, ks, part);
+            for (ushort i = 0; i < scores.get_capacity(); ++i) scores[i] += part[i];
+        }
+        scores.store(pt.slice<N, M>(0, 0));
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (ushort batch = 0; batch < M; batch += 8) {
+            ushort row = batch + sg;
+            uint pos_r = pos0 + row;
+            float ls[4];
+            float tile_max = -INFINITY;
+            for (ushort i = 0; i < 4; ++i) {
+                uint col = lane + i * 32u;
+                bool valid = (row < row_count) && (t0 + col <= pos_r);
+                float score = scores_storage[row * N + col] * 0.08838834764831845f;
+                ls[i] = valid ? score : -INFINITY;
+                tile_max = max(tile_max, ls[i]);
+            }
+            tile_max = simd_max(tile_max);
+            float old_max = row_max[row];
+            float next_max = max(old_max, tile_max);
+            bool empty = next_max == -INFINITY;
+            float scale = empty ? 1.0f : metal::precise::exp(old_max - next_max);
+            float tile_sum = 0.0f;
+            for (ushort i = 0; i < 4; ++i) {
+                ls[i] = (empty || ls[i] == -INFINITY) ? 0.0f : metal::precise::exp(ls[i] - next_max);
+                tile_sum += ls[i];
+            }
+            tile_sum = simd_sum(tile_sum);
+            if (lane == 0u) {
+                prev_scale[row] = scale;
+                row_sum[row] = row_sum[row] * scale + tile_sum;
+                row_max[row] = next_max;
+            }
+            for (ushort i = 0; i < 4; ++i) {
+                uint col = lane + i * 32u;
+                scores_storage[row * N + col] = ls[i];
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        auto vt = tensor(const_cast<device float*>(vals + ulong(t0) * kv_stride + kv_base),
+                         dextents<int, 2>{int(D), int(N)},
+                         array<int, 2>{1, int(kv_stride)});
+        auto v0t = vt.slice<D, TileK>(0, 0);
+        auto partial_output = pv.get_destination_cooperative_tensor<decltype(p0), decltype(v0t), float>();
+        for (ushort i = 0; i < partial_output.get_capacity(); ++i) partial_output[i] = 0.0f;
+        for (ushort chunk = 0; chunk < N / TileK; ++chunk) {
+            auto ps = pt.slice<TileK, M>(chunk * TileK, 0);
+            auto vs = vt.slice<D, TileK>(0, chunk * TileK);
+            auto part = pv.get_destination_cooperative_tensor<decltype(ps), decltype(vs), float>();
+            pv.run(ps, vs, part);
+            for (ushort i = 0; i < partial_output.get_capacity(); ++i) partial_output[i] += part[i];
+        }
+        for (ushort i = 0; i < running.get_capacity(); ++i) {
+            auto idx = running.get_multidimensional_index(i);
+            running[i] = running[i] * prev_scale[idx[1]] + partial_output[i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    for (uint r = tid; r < M; r += 256u) {
+        inv_sum[r] = row_sum[r] != 0.0f ? 1.0f / row_sum[r] : 0.0f;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (ushort i = 0; i < running.get_capacity(); ++i) {
+        if (!running.is_valid_element(i)) continue;
+        auto c = running.get_multidimensional_index(i);
+        uint row = uint(c[1]);
+        uint dim = uint(c[0]);
+        if (row < row_count) {
+            out[(ulong(first_row + row) * q_heads + head) * 128u + dim] =
+                running[i] * inv_sum[row] * gate_scale[row];
+        }
+    }
+}
+"""
+
+/// Optional Metal 4.0 / TensorOps batch pipeline bundle. Kept behind an
+/// Option so Attention.new succeeds on hosts without MPP support and falls
+/// back to the exact existing batch kernels.
+priv struct MppBatch {
+    library: metal.Library,
+    function: metal.Function,
+    pipe: metal.Pipeline,
+}
+
 /// Compiled 128-wide prepare and attention compute pipelines.
 pub struct Attention {
     library: metal.Library,
@@ -1613,12 +1806,30 @@ pub struct Attention {
     backup_pipe: metal.Pipeline,
     ring_batch_pipe: metal.Pipeline,
     attention_mid_batch_pipe: metal.Pipeline,
+    mpp: Option<MppBatch>,
     scratch: metal.Buffer,
 }
 
-/// Compile the MSL library and all compute pipelines on `dev`, and allocate the
-/// bounded split-KV scratch buffer for up to 16 query heads.
-pub fn Attention.new(dev: metal.Device) -> Attention needs { metal.MetalSys } fails { metal.Error } {
+/// Compile the optional MPP batch library/pipeline. Any failure (older macOS,
+/// unsupported GPU, Metal < 4.0, compile error) is reported as metal.Error so
+/// the caller can keep the exact fallback path.
+priv fn compile_mpp_batch(dev: metal.Device) -> MppBatch needs { metal.MetalSys } fails { metal.Error } {
+    let opts = metal.CompileOptions.new()
+    defer metal.CompileOptions.close(move opts)
+    metal.CompileOptions.set_language_version(opts, .V4_0)?
+    let library = dev.new_library_with_options(MPP_ATTENTION_MSL, opts)?
+    errdefer library.close()
+    let function = library.new_function("attention_mpp_full_batch")?
+    errdefer function.close()
+    let pipe = dev.new_pipeline(function)?
+    errdefer pipe.close()
+    if pipe.thread_execution_width() != 32u64 || pipe.max_threads() < ATTENTION_THREADS {
+        fail metal.Error { message: "attention: MPP batch pipeline shape unsupported" }
+    }
+    MppBatch { library, function, pipe }
+}
+
+priv fn new_attention(dev: metal.Device, enable_mpp: bool) -> Attention needs { metal.MetalSys } fails { metal.Error } {
     let library = dev.new_library(ATTENTION_MSL)?
     errdefer library.close()
     let prepare_fn = library.new_function("attention_qk_prepare_128")?
@@ -1673,6 +1884,15 @@ pub fn Attention.new(dev: metal.Device) -> Attention needs { metal.MetalSys } fa
     errdefer attention_mid_batch_fn.close()
     let attention_mid_batch_pipe = dev.new_pipeline(attention_mid_batch_fn)?
     errdefer attention_mid_batch_pipe.close()
+    let mpp: Option<MppBatch> = if enable_mpp {
+        try {
+            .Some(compile_mpp_batch(dev)?)
+        } catch {
+            metal.Error { .. } => .None,
+        }
+    } else {
+        .None
+    }
     let scratch = dev.new_buffer(BATCH_SCRATCH_BYTES)?
     errdefer scratch.close()
 
@@ -1717,13 +1937,44 @@ pub fn Attention.new(dev: metal.Device) -> Attention needs { metal.MetalSys } fa
         backup_pipe,
         ring_batch_pipe,
         attention_mid_batch_pipe,
+        mpp,
         scratch,
+    }
+}
+
+/// Compile the shared kernels and attempt the optional MPP/TensorOps batch
+/// kernel (Apple M5, macOS 26.3+, Metal 4.0). If MPP is unavailable the
+/// returned Attention has no MPP pipeline and all batch calls use the exact
+/// pre-existing kernels.
+pub fn Attention.new(dev: metal.Device) -> Attention needs { metal.MetalSys } fails { metal.Error } {
+    new_attention(dev, true)?
+}
+
+/// Compile only the exact existing kernels (never attempts MPP). Useful for
+/// tests and for callers that require bit-exact legacy batch outputs.
+pub fn Attention.new_without_mpp(dev: metal.Device) -> Attention needs { metal.MetalSys } fails { metal.Error } {
+    new_attention(dev, false)?
+}
+
+/// True when the optional MPP batch pipeline was compiled successfully.
+pub fn Attention.has_mpp_batch(a: Attention) -> bool {
+    match a.mpp {
+        .Some(_) => true,
+        .None => false,
     }
 }
 
 /// Release all pipelines, functions, scratch, and the shader library.
 pub fn Attention.close(move a: Attention) needs { metal.MetalSys } {
     metal.Buffer.close(move a.scratch)
+    match a.mpp {
+        .Some(mb) => {
+            metal.Pipeline.close(move mb.pipe)
+            metal.Function.close(move mb.function)
+            metal.Library.close(move mb.library)
+        }
+        .None => {}
+    }
     metal.Pipeline.close(move a.ring_batch_pipe)
     metal.Pipeline.close(move a.backup_pipe)
     metal.Pipeline.close(move a.attention_mid_batch_pipe)
@@ -2235,6 +2486,32 @@ priv fn encode_batch(
     enc.set_u32s(8, params)?
     enc.dispatch_threads(rows * (cfg.q_heads + cfg.kv_heads) * PREPARE_THREADS, 1, 1, PREPARE_THREADS, 1, 1)?
     enc.memory_barrier(.Buffers)?
+
+    // MPP TensorOps path for a full 16-row prefill batch whose key range fits
+    // in whole 128-key tiles inside the cache and stays below the split-KV
+    // threshold. Smaller starts and partial batches keep the existing path.
+    let mpp_max_active = base_pos + first_row + rows
+    let mpp_tile_end = ((mpp_max_active - 1u64) / 128u64 + 1u64) * 128u64
+    if rows == BATCH_ROWS && first_row == 0 && mpp_max_active >= 64u64
+        && mpp_max_active <= EXACT_CONTEXT && mpp_tile_end <= capacity
+    {
+        match a.mpp {
+            .Some(mb) => {
+                enc.set_pipeline(mb.pipe)?
+                enc.set_buffer(0, x, 0)?
+                enc.set_buffer(1, q, 0)?
+                enc.set_buffer(2, gate, 0)?
+                enc.set_buffer(3, keys, 0)?
+                enc.set_buffer(4, vals, 0)?
+                enc.set_buffer(5, out, 0)?
+                enc.set_u32s(6, params)?
+                enc.dispatch_threads(cfg.q_heads * ATTENTION_THREADS, 1, 1, ATTENTION_THREADS, 1, 1)?
+                enc.memory_barrier(.Buffers)?
+                return ()
+            }
+            .None => {}
+        }
+    }
 
     // Split the row range into contiguous regimes, mirroring the single-row
     // kernel choice at every position.

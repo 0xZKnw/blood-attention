@@ -2158,3 +2158,289 @@ test "run_norm_gate_batch and ring reject invalid rows, buffers, position and ca
         ()
     }
 }
+
+
+/// Compare the optional MPP batch path with the exact pre-existing batch path
+/// (`attn_legacy`, built with Attention.new_without_mpp) on identical copies
+/// of the inputs and KV cache. MPP changes the FP32 reduction order (TensorOps
+/// matmul + online softmax), so covered batch rows are checked with absolute
+/// tolerance `tol * max(1, |reference|)` (tests use 1e-4; measured hidden-state
+/// error is ~6e-6). Rows outside the selected batch and all fallback paths
+/// (mpp_active == false) must remain bit-identical.
+priv fn t_check_batch_mpp_vs_legacy(
+    dev: metal.Device,
+    queue: metal.Queue,
+    attn_mpp: Attention,
+    attn_legacy: Attention,
+    cfg: Config,
+    freq: [f32; 64],
+    hidden: u64,
+    base_pos: u64,
+    first_row: u64,
+    rows: u64,
+    total_rows: u64,
+    capacity: u64,
+    seed: u64,
+    mpp_active: bool,
+    tol: f32,
+) -> f32 needs { metal.MetalSys, std.test.Asserts } fails { metal.Error } {
+    let q_w = cfg.q_heads * T_HEAD
+    let kv_w = cfg.kv_heads * T_HEAD
+    let gate_len = cfg.q_heads * hidden
+    assert rows > 0 && rows <= 16 && first_row + rows <= total_rows
+    assert base_pos + first_row + rows <= capacity
+
+    let freq_buf = dev.new_buffer(256)?
+    defer freq_buf.close()
+    let q_norm_buf = dev.new_buffer(256)?
+    defer q_norm_buf.close()
+    let k_norm_buf = dev.new_buffer(256)?
+    defer k_norm_buf.close()
+    let gate_buf = dev.new_buffer(gate_len * 2)?
+    defer gate_buf.close()
+    let x_buf = dev.new_buffer(total_rows * hidden * 4)?
+    defer x_buf.close()
+    let q_m = dev.new_buffer(total_rows * q_w * 4)?
+    defer q_m.close()
+    let q_l = dev.new_buffer(total_rows * q_w * 4)?
+    defer q_l.close()
+    let k_m = dev.new_buffer(total_rows * kv_w * 4)?
+    defer k_m.close()
+    let k_l = dev.new_buffer(total_rows * kv_w * 4)?
+    defer k_l.close()
+    let v_m = dev.new_buffer(total_rows * kv_w * 4)?
+    defer v_m.close()
+    let v_l = dev.new_buffer(total_rows * kv_w * 4)?
+    defer v_l.close()
+    let out_m = dev.new_buffer(total_rows * q_w * 4)?
+    defer out_m.close()
+    let out_l = dev.new_buffer(total_rows * q_w * 4)?
+    defer out_l.close()
+    let keys_m = dev.new_buffer(capacity * kv_w * 4)?
+    defer keys_m.close()
+    let keys_l = dev.new_buffer(capacity * kv_w * 4)?
+    defer keys_l.close()
+    let vals_m = dev.new_buffer(capacity * kv_w * 4)?
+    defer vals_m.close()
+    let vals_l = dev.new_buffer(capacity * kv_w * 4)?
+    defer vals_l.close()
+
+    freq_buf.write_f32(0, freq)?
+    let q_norm_bits: [u16; 128] = [0; 128]
+    let k_norm_bits: [u16; 128] = [0; 128]
+    for i in 0..128u64 {
+        q_norm_bits[i] = T_BF16_TABLE[(i * 3 + 1 + seed % 5) % 8]
+        k_norm_bits[i] = T_BF16_TABLE[(i * 5 + 2 + seed % 3) % 8]
+    }
+    q_norm_buf.write_u16(0, q_norm_bits)?
+    k_norm_buf.write_u16(0, k_norm_bits)?
+    let gate_bits: Vec<u16> = []
+    for i in 0..gate_len {
+        gate_bits.push(T_HALF_TABLE[(i * 5 + 3 + seed) % 8])
+    }
+    gate_buf.write_u16(0, gate_bits.view_of())?
+
+    let x_host: Vec<f32> = []
+    let q_host: Vec<f32> = []
+    let k_host: Vec<f32> = []
+    let v_host: Vec<f32> = []
+    let out_host: Vec<f32> = []
+    for r in 0..total_rows {
+        let rs = seed + r * 19u64
+        for i in 0..hidden { x_host.push(t_value(rs, i)) }
+        for i in 0..q_w {
+            q_host.push(t_value(rs + 1u64, i))
+            out_host.push(t_value(rs + 900u64, i))
+        }
+        for i in 0..kv_w {
+            k_host.push(t_value(rs + 3u64, i))
+            v_host.push(t_value(rs + 4u64, i))
+        }
+    }
+    let keys_host: Vec<f32> = []
+    let vals_host: Vec<f32> = []
+    for r in 0..capacity {
+        let rs = seed + 500u64 + r * 13u64
+        for i in 0..kv_w {
+            keys_host.push(t_value(rs, i))
+            vals_host.push(t_value(rs + 1u64, i))
+        }
+    }
+    x_buf.write_f32(0, x_host.view_of())?
+    q_m.write_f32(0, q_host.view_of())?
+    q_l.write_f32(0, q_host.view_of())?
+    k_m.write_f32(0, k_host.view_of())?
+    k_l.write_f32(0, k_host.view_of())?
+    v_m.write_f32(0, v_host.view_of())?
+    v_l.write_f32(0, v_host.view_of())?
+    out_m.write_f32(0, out_host.view_of())?
+    out_l.write_f32(0, out_host.view_of())?
+    keys_m.write_f32(0, keys_host.view_of())?
+    keys_l.write_f32(0, keys_host.view_of())?
+    vals_m.write_f32(0, vals_host.view_of())?
+    vals_l.write_f32(0, vals_host.view_of())?
+
+    let cb_m = queue.new_command_buffer()?
+    let enc_m = cb_m.compute_encoder()?
+    attn_mpp.run_norm_gate_batch(
+        enc_m, cfg, freq_buf, x_buf, q_m, k_m, v_m,
+        q_norm_buf, k_norm_buf, gate_buf, keys_m, vals_m, out_m,
+        base_pos, first_row, rows,
+    )?
+    enc_m.end()?
+    cb_m.commit()?
+    cb_m.wait()?
+    enc_m.close()
+    cb_m.close()
+
+    let cb_l = queue.new_command_buffer()?
+    let enc_l = cb_l.compute_encoder()?
+    attn_legacy.run_norm_gate_batch(
+        enc_l, cfg, freq_buf, x_buf, q_l, k_l, v_l,
+        q_norm_buf, k_norm_buf, gate_buf, keys_l, vals_l, out_l,
+        base_pos, first_row, rows,
+    )?
+    enc_l.end()?
+    cb_l.commit()?
+    cb_l.wait()?
+    enc_l.close()
+    cb_l.close()
+
+    let a: [f32; 2048] = [0.0; 2048]
+    let b: [f32; 2048] = [0.0; 2048]
+    // Preparation (q/k rotations and cache writes) is identical on both paths.
+    for r in 0..total_rows {
+        q_m.read_f32(r * q_w, mut a[0..q_w])?
+        q_l.read_f32(r * q_w, mut b[0..q_w])?
+        for i in 0..q_w { assert t_bit_equal(a[i], b[i]) }
+        k_m.read_f32(r * kv_w, mut a[0..kv_w])?
+        k_l.read_f32(r * kv_w, mut b[0..kv_w])?
+        for i in 0..kv_w { assert t_bit_equal(a[i], b[i]) }
+        v_m.read_f32(r * kv_w, mut a[0..kv_w])?
+        v_l.read_f32(r * kv_w, mut b[0..kv_w])?
+        for i in 0..kv_w { assert t_bit_equal(a[i], b[i]) }
+    }
+    for r in first_row..first_row + rows {
+        let pos = base_pos + r
+        keys_m.read_f32(pos * kv_w, mut a[0..kv_w])?
+        keys_l.read_f32(pos * kv_w, mut b[0..kv_w])?
+        for i in 0..kv_w { assert t_bit_equal(a[i], b[i]) }
+        vals_m.read_f32(pos * kv_w, mut a[0..kv_w])?
+        vals_l.read_f32(pos * kv_w, mut b[0..kv_w])?
+        for i in 0..kv_w { assert t_bit_equal(a[i], b[i]) }
+    }
+
+    let max_diff: f32 = 0.0f32
+    for r in 0..total_rows {
+        out_m.read_f32(r * q_w, mut a[0..q_w])?
+        out_l.read_f32(r * q_w, mut b[0..q_w])?
+        let covered = mpp_active && r >= first_row && r < first_row + rows
+        for i in 0..q_w {
+            let got = a[i]
+            let want = b[i]
+            if covered {
+                let d = (got - want).abs()
+                if d > max_diff { max_diff = d }
+                let mag = want.abs()
+                let denom = if mag > 1.0f32 { mag } else { 1.0f32 }
+                assert d <= tol * denom
+            } else {
+                assert t_bit_equal(got, want)
+            }
+        }
+    }
+    max_diff
+}
+
+test "MPP batch full attention matches legacy batch within tolerance" {
+    provide { metal.MetalSys, std.sys.Host } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let queue = dev.new_queue()?
+        defer queue.close()
+        let attn_mpp = Attention.new(dev)?
+        defer attn_mpp.close()
+        let attn_legacy = Attention.new_without_mpp(dev)?
+        defer attn_legacy.close()
+        assert !attn_legacy.has_mpp_batch()
+
+        if attn_mpp.has_mpp_batch() {
+            let cfg = Config { q_heads: 16, kv_heads: 4, window: 0, rope_pairs: 32 }
+            let freq = t_freq(1000000.0f32, 32)
+            let tol: f32 = 1.0e-4f32
+            // Threshold boundary: max_active == 64, tile_end == 128 == capacity.
+            let d1 = t_check_batch_mpp_vs_legacy(
+                dev, queue, attn_mpp, attn_legacy, cfg, freq, 32, 48, 0, 16, 16, 128,
+                6100u64, true, tol,
+            )?
+            assert d1 > 0.0f32
+            // 16 rows plus 4 untouched rows; max_active 136, 2 key tiles.
+            let d2 = t_check_batch_mpp_vs_legacy(
+                dev, queue, attn_mpp, attn_legacy, cfg, freq, 64, 120, 0, 16, 20, 256,
+                6200u64, true, tol,
+            )?
+            assert d2 > 0.0f32
+            // 512 active scores, 4 key tiles, capacity larger than aligned tile.
+            let d3 = t_check_batch_mpp_vs_legacy(
+                dev, queue, attn_mpp, attn_legacy, cfg, freq, 64, 496, 0, 16, 16, 600,
+                6300u64, true, tol,
+            )?
+            assert d3 > 0.0f32
+            // 2048 active scores, 16 key tiles, exactly aligned capacity.
+            let d4 = t_check_batch_mpp_vs_legacy(
+                dev, queue, attn_mpp, attn_legacy, cfg, freq, 32, 2032, 0, 16, 16, 2048,
+                6400u64, true, tol,
+            )?
+            assert d4 > 0.0f32
+        }
+        ()
+    }
+}
+
+test "batch MPP activation boundaries fall back bit-exactly" {
+    provide { metal.MetalSys, std.sys.Host } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let queue = dev.new_queue()?
+        defer queue.close()
+        let attn_mpp = Attention.new(dev)?
+        defer attn_mpp.close()
+        let attn_legacy = Attention.new_without_mpp(dev)?
+        defer attn_legacy.close()
+        assert !attn_legacy.has_mpp_batch()
+        let cfg = Config { q_heads: 16, kv_heads: 4, window: 0, rope_pairs: 32 }
+        let freq = t_freq(1000000.0f32, 32)
+        let tol: f32 = 1.0e-4f32
+        // rows != 16 (max_active 108 >= 64 and aligned cache would otherwise qualify).
+        let f1 = t_check_batch_mpp_vs_legacy(
+            dev, queue, attn_mpp, attn_legacy, cfg, freq, 32, 100, 0, 8, 8, 256,
+            7100u64, false, tol,
+        )?
+        assert f1 == 0.0f32
+        // max_active < 64.
+        let f2 = t_check_batch_mpp_vs_legacy(
+            dev, queue, attn_mpp, attn_legacy, cfg, freq, 32, 0, 0, 16, 16, 160,
+            7200u64, false, tol,
+        )?
+        assert f2 == 0.0f32
+        // Cache not covering the aligned 128-key tile (136 active, 256 tile, cap 200).
+        let f3 = t_check_batch_mpp_vs_legacy(
+            dev, queue, attn_mpp, attn_legacy, cfg, freq, 32, 120, 0, 16, 16, 200,
+            7300u64, false, tol,
+        )?
+        assert f3 == 0.0f32
+        // first_row != 0: rows 0..3 untouched, selected rows use legacy bit-exact.
+        let f4 = t_check_batch_mpp_vs_legacy(
+            dev, queue, attn_mpp, attn_legacy, cfg, freq, 32, 100, 4, 16, 20, 256,
+            7400u64, false, tol,
+        )?
+        assert f4 == 0.0f32
+        // max_active > 8192: legacy split-KV path bit-exact.
+        let f5 = t_check_batch_mpp_vs_legacy(
+            dev, queue, attn_mpp, attn_legacy, cfg, freq, 16, 8177, 0, 16, 16, 8320,
+            7500u64, false, tol,
+        )?
+        assert f5 == 0.0f32
+        ()
+    }
+}

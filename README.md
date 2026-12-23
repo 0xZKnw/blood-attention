@@ -41,8 +41,12 @@ and parity across wrap; the long and split kernels also honor ring addressing.
 Changing head counts, window, frequencies, gate width, or optional norm/gate
 does not reorder any reductions.
 
-Requires `~/.blood/bin/blood` 0.0.19 and a Metal-capable Apple Silicon GPU. The
-dependency is [blood-metal](https://github.com/0xZKnw/blood-metal) pinned in
+Requires `~/.blood/bin/blood` 0.0.19 and a Metal-capable Apple Silicon GPU. On
+Apple M5 with macOS 26.3 or newer (Metal 4.0 / MetalPerformancePrimitives
+TensorOps), `Attention.new` also compiles an optional MPP batch attention
+kernel; if MPP or Metal 4.0 is unavailable, `Attention.new` still succeeds and
+uses the exact existing batch kernels unchanged. The dependency is
+[blood-metal](https://github.com/0xZKnw/blood-metal) pinned in
 `package.lock` at `bea2805845553347b49a84c7d8587ea07be5619a` (path `metal`,
 `allow_ffi: true`). The Makefile fetches it; a separate checkout is not needed.
 
@@ -112,6 +116,11 @@ pub struct Attention { /* compiled pipelines + bounded scratch */ }
 pub fn Attention.new(dev: metal.Device) -> Attention
     needs { metal.MetalSys } fails { metal.Error }
 
+pub fn Attention.new_without_mpp(dev: metal.Device) -> Attention
+    needs { metal.MetalSys } fails { metal.Error }
+
+pub fn Attention.has_mpp_batch(a: Attention) -> bool
+
 pub fn Attention.close(move a: Attention) needs { metal.MetalSys }
 ```
 
@@ -121,7 +130,9 @@ Query heads in each contiguous group of `q_heads / kv_heads` share one KV head.
 runtime parameters of the compiled pipelines. Choose a config per call and pass
 the desired frequency buffer. `Attention.new` compiles the prepare, short,
 long, split, and reduce compute pipelines and allocates the bounded split-KV
-scratch buffer once.
+scratch buffer once; it also attempts (but does not require) compilation of the
+optional MPP/TensorOps batch pipeline. `Attention.has_mpp_batch` reports
+whether that pipeline is available on the instance.
 Use one instance per concurrently executing queue. The split-KV path reuses
 the instance's scratch buffer between ordered dispatches.
 
@@ -160,6 +171,32 @@ reduction order for each row:
 Both return no value and append their dispatches and buffer barriers to `enc`.
 Rows are independent apart from causal visibility of earlier rows; validate
 the result against per-row `run_norm_gate_row` calls when integrating.
+
+### Optional MPP/TensorOps full-attention batch (Apple M5, macOS 26.3+)
+
+When the optional MPP pipeline is available, `run_norm_gate_batch` (unbounded
+full attention, `window == 0`) uses a TensorOps `matmul2d` kernel for QK^T and
+PV with an online FP32 softmax in 16-row × 128-key tiles under these exact
+conditions:
+
+- `rows == 16` and `first_row == 0`;
+- `max_active = base_pos + first_row + rows` is in `64..=8192`;
+- the cache capacity covers the aligned key range
+  `ceil(max_active / 128) * 128` (whole 128-key tiles inside the cache);
+- the optional MPP library/pipeline compiled successfully.
+
+One 256-thread block per query head processes all 16 rows together (Q/K/V and
+the KV cache stay FP32); the output gate is applied in the kernel. Outside
+these conditions (partial batches, `first_row != 0`, `max_active < 64`,
+`max_active > 8192`, unaligned/short caches, sliding rings, or a host without
+MPP support), the pre-existing batch kernels are used and remain bit-exact
+with the single-row arithmetic. On the MPP path, TensorOps reduction order and
+online softmax introduce a very light numeric difference (measured max output
+error about `6e-6` on random inputs); top-1 tokens are preserved and tests
+compare MPP outputs against the existing batch kernels with tolerance `1e-4`
+relative to `max(1, |reference|)`. Numeric parity is not bit-exact on the MPP
+path. `Attention.new_without_mpp` explicitly builds only the legacy exact
+kernels (for tests or strict parity callers).
 
 Common arguments:
 
@@ -247,7 +284,7 @@ entry point also requires `window` in `1..=2048`, a cache capacity equal to
 
 ## Tests
 
-`attention/attention_tests.blood` runs 17 GPU tests and compares results and
+`attention/attention_tests.blood` runs 19 GPU tests and compares results and
 cache rows against an independent CPU reference (including BF16 norm weights, F16 gate decoding,
 RoPE cos/sin at absolute positions, causal softmax, GQA groups, window start,
 ring modulo addressing, and sigmoid gate). Run the test process under the
@@ -305,6 +342,15 @@ Cases cover:
 - rejection of invalid batched rows (0 and 17), short buffers, overflowed
   position/capacity and window/ring mismatches;
 - preserved short-context cases (general GQA and the 128-wide LFM3-shaped
-  paths) whose CPU comparisons guard the unchanged fast-path reduction order.
+  paths) whose CPU comparisons guard the unchanged fast-path reduction order;
+- optional MPP batch path on Apple M5/macOS 26.3+ (when
+  `Attention.has_mpp_batch()` is true): 16-row full-attention batches at
+  `max_active` 64, 136, 512 and 2048 with aligned caches, compared against
+  `Attention.new_without_mpp` legacy batch outputs with tolerance `1e-4`
+  relative to `max(1, |reference|)`, checking unchanged untouched rows and
+  identical preparation/cache writes;
+- MPP fallback conditions bit-exact against the legacy batch path:
+  `rows != 16`, `max_active < 64`, cache not covering the aligned 128-key
+  tile, `first_row != 0`, and `max_active > 8192` (legacy split-KV path).
 
 No model weights or full model runtime are included.
