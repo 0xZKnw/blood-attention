@@ -510,8 +510,496 @@ priv fn t_check_long_case(
     }
 }
 
+/// Independent CPU attention reference for a prefilled cache. Row `pos` of the
+/// cache is overwritten by prepare, so the reference uses the rotated new K and
+/// raw new V for `t == pos` and reads the prefilled cache for earlier keys.
+/// `ring` indexes rows with `t % cache_rows`. `k_rot` receives the rotated K.
+priv fn t_cpu_ref_cache(
+    cfg: Config,
+    pos: u64,
+    freq: [f32],
+    use_norm: bool,
+    use_gate: bool,
+    q_norm: [u16],
+    k_norm: [u16],
+    gate_bits: [u16],
+    x: [f32],
+    q_in: [f32],
+    k_in: [f32],
+    v_in: [f32],
+    keys: [f32],
+    vals: [f32],
+    cache_rows: u64,
+    ring: bool,
+    mut k_rot: [f32],
+    mut out: [f32],
+) {
+    let q_work: [f32; 4096] = [0.0; 4096]
+    let k_work: [f32; 512] = [0.0; 512]
+    let scores: Vec<f32> = []
+    let kv_elems = cfg.kv_heads * T_HEAD
+    let hidden = x.len()
+
+    for h in 0..cfg.q_heads {
+        let off = h * T_HEAD
+        for i in 0..T_HEAD {
+            q_work[off + i] = q_in[off + i]
+        }
+        if use_norm {
+            let sum = 0.0f32
+            for i in 0..T_HEAD {
+                let v = q_work[off + i]
+                sum += v * v
+            }
+            let inv_rms = 1.0f32 / std.f32.sqrt(sum * (1.0f32 / 128.0f32) + 1.0e-5f32)
+            for i in 0..T_HEAD {
+                q_work[off + i] = (q_work[off + i] * inv_rms) * t_bf16(q_norm[i])
+            }
+        }
+        for i in 0..cfg.rope_pairs {
+            let a = q_work[off + i]
+            let b = q_work[off + 64u64 + i]
+            let angle = pos.to_f32() * freq[i]
+            let c = std.f32.cos(angle)
+            let s = std.f32.sin(angle)
+            q_work[off + i] = a * c - b * s
+            q_work[off + 64u64 + i] = b * c + a * s
+        }
+    }
+
+    for h in 0..cfg.kv_heads {
+        let off = h * T_HEAD
+        for i in 0..T_HEAD {
+            k_work[off + i] = k_in[off + i]
+        }
+        if use_norm {
+            let sum = 0.0f32
+            for i in 0..T_HEAD {
+                let v = k_work[off + i]
+                sum += v * v
+            }
+            let inv_rms = 1.0f32 / std.f32.sqrt(sum * (1.0f32 / 128.0f32) + 1.0e-5f32)
+            for i in 0..T_HEAD {
+                k_work[off + i] = (k_work[off + i] * inv_rms) * t_bf16(k_norm[i])
+            }
+        }
+        for i in 0..cfg.rope_pairs {
+            let a = k_work[off + i]
+            let b = k_work[off + 64u64 + i]
+            let angle = pos.to_f32() * freq[i]
+            let c = std.f32.cos(angle)
+            let s = std.f32.sin(angle)
+            k_work[off + i] = a * c - b * s
+            k_work[off + 64u64 + i] = b * c + a * s
+        }
+    }
+    for i in 0..kv_elems {
+        k_rot[i] = k_work[i]
+    }
+
+    let start = if cfg.window != 0 && pos + 1 > cfg.window { pos + 1 - cfg.window } else { 0 }
+    let count = pos + 1 - start
+    let group = cfg.q_heads / cfg.kv_heads
+    let scale = 1.0f32 / std.f32.sqrt(128.0f32)
+
+    for h in 0..cfg.q_heads {
+        let kv_head = h / group
+        scores.clear()
+        for ti in 0..count {
+            let t = start + ti
+            let dot = 0.0f32
+            if t == pos {
+                for i in 0..T_HEAD {
+                    dot += q_work[h * T_HEAD + i] * k_work[kv_head * T_HEAD + i]
+                }
+            } else {
+                let slot = if ring { t % cache_rows } else { t }
+                let base = slot * kv_elems + kv_head * T_HEAD
+                for i in 0..T_HEAD {
+                    dot += q_work[h * T_HEAD + i] * keys[base + i]
+                }
+            }
+            scores.push(dot * scale)
+        }
+        let row_max = scores[0]
+        for ti in 1..count {
+            row_max = std.f32.max(row_max, scores[ti])
+        }
+        let row_sum = 0.0f32
+        for ti in 0..count {
+            let e = std.f32.exp(scores[ti] - row_max)
+            scores[ti] = e
+            row_sum += e
+        }
+        for i in 0..T_HEAD {
+            let acc = 0.0f32
+            for ti in 0..count {
+                let t = start + ti
+                let weight = scores[ti] / row_sum
+                if t == pos {
+                    acc += weight * v_in[kv_head * T_HEAD + i]
+                } else {
+                    let slot = if ring { t % cache_rows } else { t }
+                    acc += weight * vals[slot * kv_elems + kv_head * T_HEAD + i]
+                }
+            }
+            out[h * T_HEAD + i] = acc
+        }
+        if use_gate {
+            let logit = 0.0f32
+            for j in 0..hidden {
+                logit += x[j] * t_half(gate_bits[h * hidden + j])
+            }
+            let gate_scale = if logit >= 0.0f32 {
+                1.0f32 / (1.0f32 + std.f32.exp(-logit))
+            } else {
+                let e = std.f32.exp(logit)
+                e / (1.0f32 + e)
+            }
+            for i in 0..T_HEAD {
+                out[h * T_HEAD + i] = out[h * T_HEAD + i] * gate_scale
+            }
+        }
+    }
+}
+
+/// Prefill a cache whose active window is the whole cache (full cache at
+/// `pos = capacity - 1`, or a ring with `window == capacity` and `pos >=
+/// capacity`), run one step, and compare output and cache writes with CPU.
+priv fn t_check_cache_case(
+    dev: metal.Device,
+    queue: metal.Queue,
+    attn: Attention,
+    cfg: Config,
+    freq: [f32; 64],
+    use_norm: bool,
+    use_gate: bool,
+    hidden: u64,
+    capacity: u64,
+    pos: u64,
+) needs { metal.MetalSys, std.test.Asserts } fails { metal.Error } {
+    let q_elems = cfg.q_heads * T_HEAD
+    let kv_elems = cfg.kv_heads * T_HEAD
+    let gate_len = cfg.q_heads * hidden
+    let cache_elems = capacity * kv_elems
+    let ring = cfg.window != 0 && capacity == cfg.window
+    let start = if cfg.window != 0 && pos + 1 > cfg.window { pos + 1 - cfg.window } else { 0 }
+    let count = pos + 1 - start
+    assert count == capacity
+    assert q_elems <= 4096 && kv_elems <= 512
+
+    let x_buf = dev.new_buffer(hidden * 4)?
+    defer x_buf.close()
+    let gate_buf = dev.new_buffer(gate_len * 2)?
+    defer gate_buf.close()
+    let q_buf = dev.new_buffer(q_elems * 4)?
+    defer q_buf.close()
+    let k_buf = dev.new_buffer(kv_elems * 4)?
+    defer k_buf.close()
+    let v_buf = dev.new_buffer(kv_elems * 4)?
+    defer v_buf.close()
+    let q_norm_buf = dev.new_buffer(256)?
+    defer q_norm_buf.close()
+    let k_norm_buf = dev.new_buffer(256)?
+    defer k_norm_buf.close()
+    let keys_buf = dev.new_buffer(cache_elems * 4)?
+    defer keys_buf.close()
+    let vals_buf = dev.new_buffer(cache_elems * 4)?
+    defer vals_buf.close()
+    let out_buf = dev.new_buffer(q_elems * 4)?
+    defer out_buf.close()
+    let freq_buf = dev.new_buffer(256)?
+    defer freq_buf.close()
+
+    freq_buf.write_f32(0, freq)?
+
+    let q_norm_bits: [u16; 128] = [0; 128]
+    let k_norm_bits: [u16; 128] = [0; 128]
+    for i in 0..128u64 {
+        q_norm_bits[i] = T_BF16_TABLE[(i * 3 + 1) % 8]
+        k_norm_bits[i] = T_BF16_TABLE[(i * 5 + 2) % 8]
+    }
+    q_norm_buf.write_u16(0, q_norm_bits)?
+    k_norm_buf.write_u16(0, k_norm_bits)?
+
+    let gate_bits: Vec<u16> = []
+    for i in 0..gate_len {
+        gate_bits.push(T_HALF_TABLE[(i * 5 + 3) % 8])
+    }
+    gate_buf.write_u16(0, gate_bits.view_of())?
+
+    let seed = 17000u64 + pos * 7u64
+    let q_host: Vec<f32> = []
+    let k_host: Vec<f32> = []
+    let v_host: Vec<f32> = []
+    let x_host: Vec<f32> = []
+    for i in 0..q_elems {
+        q_host.push(t_value(seed, i))
+    }
+    for i in 0..kv_elems {
+        k_host.push(t_value(seed + 1u64, i))
+        v_host.push(t_value(seed + 2u64, i))
+    }
+    for i in 0..hidden {
+        x_host.push(t_value(seed + 3u64, i))
+    }
+    q_buf.write_f32(0, q_host.view_of())?
+    k_buf.write_f32(0, k_host.view_of())?
+    v_buf.write_f32(0, v_host.view_of())?
+    x_buf.write_f32(0, x_host.view_of())?
+
+    // Lay out the prefill in slot order, with each slot holding the nonuniform
+    // value for its absolute key position. For a ring every slot is live.
+    let keys_host: Vec<f32> = Vec.with_capacity<f32>(cache_elems)
+    let vals_host: Vec<f32> = Vec.with_capacity<f32>(cache_elems)
+    for s in 0..capacity {
+        let t = if ring {
+            start + ((s + capacity - (start % capacity)) % capacity)
+        } else {
+            s
+        }
+        let rseed = 19000u64 + t * 13u64
+        for i in 0..kv_elems {
+            keys_host.push(t_value(rseed, i))
+            vals_host.push(t_value(rseed + 1u64, i))
+        }
+    }
+    keys_buf.write_f32(0, keys_host.view_of())?
+    vals_buf.write_f32(0, vals_host.view_of())?
+
+    let cb = queue.new_command_buffer()?
+    let enc = cb.compute_encoder()?
+    if use_norm && use_gate {
+        attn.run_norm_gate(
+            enc, cfg, freq_buf, x_buf, q_buf, k_buf, v_buf,
+            q_norm_buf, k_norm_buf, gate_buf, keys_buf, vals_buf, out_buf, pos,
+        )?
+    } else if use_norm {
+        attn.run_norm(
+            enc, cfg, freq_buf, q_buf, k_buf, v_buf,
+            q_norm_buf, k_norm_buf, keys_buf, vals_buf, out_buf, pos,
+        )?
+    } else if use_gate {
+        attn.run_gate(
+            enc, cfg, freq_buf, x_buf, q_buf, k_buf, v_buf,
+            gate_buf, keys_buf, vals_buf, out_buf, pos,
+        )?
+    } else {
+        attn.run(
+            enc, cfg, freq_buf, q_buf, k_buf, v_buf,
+            keys_buf, vals_buf, out_buf, pos,
+        )?
+    }
+    enc.end()?
+    cb.commit()?
+    cb.wait()?
+    enc.close()
+    cb.close()
+
+    let out_ref: [f32; 4096] = [0.0; 4096]
+    let k_rot: [f32; 512] = [0.0; 512]
+    t_cpu_ref_cache(
+        cfg, pos, freq, use_norm, use_gate, q_norm_bits, k_norm_bits,
+        gate_bits.view_of(), x_host.view_of(), q_host.view_of(),
+        k_host.view_of(), v_host.view_of(), keys_host.view_of(), vals_host.view_of(),
+        capacity, ring, mut k_rot[0..kv_elems], mut out_ref[0..q_elems],
+    )
+
+    let got_out: [f32; 4096] = [0.0; 4096]
+    out_buf.read_f32(0, mut got_out[0..q_elems])?
+    for i in 0..q_elems {
+        assert t_close(got_out[i], out_ref[i])
+    }
+
+    let write_slot = if ring { pos % capacity } else { pos }
+    let got_row_k: [f32; 512] = [0.0; 512]
+    let got_row_v: [f32; 512] = [0.0; 512]
+    keys_buf.read_f32(write_slot * kv_elems, mut got_row_k[0..kv_elems])?
+    vals_buf.read_f32(write_slot * kv_elems, mut got_row_v[0..kv_elems])?
+    for i in 0..kv_elems {
+        assert t_close(got_row_k[i], k_rot[i])
+        assert (got_row_v[i] - v_host[i]).abs() <= 1.0e-6f32
+    }
+
+    if capacity <= 16384u64 {
+        for s in 0..capacity {
+            if s != write_slot {
+                keys_buf.read_f32(s * kv_elems, mut got_row_k[0..kv_elems])?
+                vals_buf.read_f32(s * kv_elems, mut got_row_v[0..kv_elems])?
+                for i in 0..kv_elems {
+                    assert got_row_k[i] == keys_host[s * kv_elems + i]
+                    assert got_row_v[i] == vals_host[s * kv_elems + i]
+                }
+            }
+        }
+    } else {
+        for s in [0u64, pos - 1u64] {
+            if s != write_slot {
+                keys_buf.read_f32(s * kv_elems, mut got_row_k[0..kv_elems])?
+                vals_buf.read_f32(s * kv_elems, mut got_row_v[0..kv_elems])?
+                for i in 0..kv_elems {
+                    assert got_row_k[i] == keys_host[s * kv_elems + i]
+                    assert got_row_v[i] == vals_host[s * kv_elems + i]
+                }
+            }
+        }
+    }
+}
+
+/// Stream positions through a physical `capacity == window` ring cache and
+/// compare every output and the final ring contents against the CPU reference.
+priv fn t_check_ring_stream_case(
+    dev: metal.Device,
+    queue: metal.Queue,
+    attn: Attention,
+    cfg: Config,
+    freq: [f32; 64],
+    use_norm: bool,
+    use_gate: bool,
+    hidden: u64,
+    capacity: u64,
+    tokens: u64,
+) needs { metal.MetalSys, std.test.Asserts } fails { metal.Error } {
+    assert cfg.window == capacity && tokens > capacity
+    let q_elems = cfg.q_heads * T_HEAD
+    let kv_elems = cfg.kv_heads * T_HEAD
+    let gate_len = cfg.q_heads * hidden
+
+    let x_buf = dev.new_buffer(hidden * 4)?
+    defer x_buf.close()
+    let gate_buf = dev.new_buffer(gate_len * 2)?
+    defer gate_buf.close()
+    let q_buf = dev.new_buffer(q_elems * 4)?
+    defer q_buf.close()
+    let k_buf = dev.new_buffer(kv_elems * 4)?
+    defer k_buf.close()
+    let v_buf = dev.new_buffer(kv_elems * 4)?
+    defer v_buf.close()
+    let q_norm_buf = dev.new_buffer(256)?
+    defer q_norm_buf.close()
+    let k_norm_buf = dev.new_buffer(256)?
+    defer k_norm_buf.close()
+    let keys_buf = dev.new_buffer(capacity * kv_elems * 4)?
+    defer keys_buf.close()
+    let vals_buf = dev.new_buffer(capacity * kv_elems * 4)?
+    defer vals_buf.close()
+    let out_buf = dev.new_buffer(q_elems * 4)?
+    defer out_buf.close()
+    let freq_buf = dev.new_buffer(256)?
+    defer freq_buf.close()
+
+    freq_buf.write_f32(0, freq)?
+
+    let q_norm_bits: [u16; 128] = [0; 128]
+    let k_norm_bits: [u16; 128] = [0; 128]
+    for i in 0..128u64 {
+        q_norm_bits[i] = T_BF16_TABLE[(i * 3 + 1) % 8]
+        k_norm_bits[i] = T_BF16_TABLE[(i * 5 + 2) % 8]
+    }
+    q_norm_buf.write_u16(0, q_norm_bits)?
+    k_norm_buf.write_u16(0, k_norm_bits)?
+
+    let gate_bits: Vec<u16> = []
+    for i in 0..gate_len {
+        gate_bits.push(T_HALF_TABLE[(i * 5 + 3) % 8])
+    }
+    gate_buf.write_u16(0, gate_bits.view_of())?
+
+    let q_host: Vec<f32> = []
+    let k_host: Vec<f32> = []
+    let v_host: Vec<f32> = []
+    let x_host: Vec<f32> = []
+    for i in 0..q_elems {
+        q_host.push(0.0)
+    }
+    for i in 0..kv_elems {
+        k_host.push(0.0)
+        v_host.push(0.0)
+    }
+    for i in 0..hidden {
+        x_host.push(0.0)
+    }
+    let out_ref: Vec<f32> = []
+    for i in 0..q_elems {
+        out_ref.push(0.0)
+    }
+    let keys_ref: Vec<f32> = []
+    let vals_ref: Vec<f32> = []
+    let got: [f32; 4096] = [0.0; 4096]
+
+    for pos in 0..tokens {
+        let seed = 21000u64 + pos * 7u64
+        for i in 0..q_elems {
+            q_host[i] = t_value(seed, i)
+        }
+        for i in 0..kv_elems {
+            k_host[i] = t_value(seed + 1u64, i)
+            v_host[i] = t_value(seed + 2u64, i)
+        }
+        for i in 0..hidden {
+            x_host[i] = t_value(seed + 3u64, i)
+        }
+        q_buf.write_f32(0, q_host.view_of())?
+        k_buf.write_f32(0, k_host.view_of())?
+        v_buf.write_f32(0, v_host.view_of())?
+        x_buf.write_f32(0, x_host.view_of())?
+
+        let cb = queue.new_command_buffer()?
+        let enc = cb.compute_encoder()?
+        if use_norm && use_gate {
+            attn.run_norm_gate(
+                enc, cfg, freq_buf, x_buf, q_buf, k_buf, v_buf,
+                q_norm_buf, k_norm_buf, gate_buf, keys_buf, vals_buf, out_buf, pos,
+            )?
+        } else if use_norm {
+            attn.run_norm(
+                enc, cfg, freq_buf, q_buf, k_buf, v_buf,
+                q_norm_buf, k_norm_buf, keys_buf, vals_buf, out_buf, pos,
+            )?
+        } else if use_gate {
+            attn.run_gate(
+                enc, cfg, freq_buf, x_buf, q_buf, k_buf, v_buf,
+                gate_buf, keys_buf, vals_buf, out_buf, pos,
+            )?
+        } else {
+            attn.run(
+                enc, cfg, freq_buf, q_buf, k_buf, v_buf,
+                keys_buf, vals_buf, out_buf, pos,
+            )?
+        }
+        enc.end()?
+        cb.commit()?
+        cb.wait()?
+        enc.close()
+        cb.close()
+
+        t_cpu_step(
+            cfg, pos, freq, use_norm, use_gate, q_norm_bits, k_norm_bits,
+            gate_bits.view_of(), x_host.view_of(), q_host.view_of(),
+            k_host.view_of(), v_host.view_of(), mut keys_ref, mut vals_ref, mut out_ref,
+        )
+        out_buf.read_f32(0, mut got[0..q_elems])?
+        for i in 0..q_elems {
+            assert t_close(got[i], out_ref[i])
+        }
+    }
+
+    let last = tokens - 1
+    let got_row_k: [f32; 512] = [0.0; 512]
+    let got_row_v: [f32; 512] = [0.0; 512]
+    for s in 0..capacity {
+        let t = last - ((last - s) % capacity)
+        keys_buf.read_f32(s * kv_elems, mut got_row_k[0..kv_elems])?
+        vals_buf.read_f32(s * kv_elems, mut got_row_v[0..kv_elems])?
+        for i in 0..kv_elems {
+            assert t_close(got_row_k[i], keys_ref[t * kv_elems + i])
+            assert (got_row_v[i] - vals_ref[t * kv_elems + i]).abs() <= 1.0e-6f32
+        }
+    }
+}
+
 test "general GQA attention matches CPU across positions, window, RoPE, norm and gate" {
-    provide { metal.MetalSys } {
+    provide { metal.MetalSys, std.sys.Host } {
         let dev = metal.Device.system_default()?
         defer dev.close()
         let queue = dev.new_queue()?
@@ -530,7 +1018,7 @@ test "general GQA attention matches CPU across positions, window, RoPE, norm and
 }
 
 test "128-wide LFM3-shaped heads, partial and full RoPE, window and gate match CPU" {
-    provide { metal.MetalSys } {
+    provide { metal.MetalSys, std.sys.Host } {
         let dev = metal.Device.system_default()?
         defer dev.close()
         let queue = dev.new_queue()?
@@ -550,7 +1038,7 @@ test "128-wide LFM3-shaped heads, partial and full RoPE, window and gate match C
 }
 
 test "sliding window includes the query and crosses the 256-token boundary" {
-    provide { metal.MetalSys } {
+    provide { metal.MetalSys, std.sys.Host } {
         let dev = metal.Device.system_default()?
         defer dev.close()
         let queue = dev.new_queue()?
@@ -566,7 +1054,7 @@ test "sliding window includes the query and crosses the 256-token boundary" {
 }
 
 test "long context GQA beyond 2048 matches CPU reference" {
-    provide { metal.MetalSys } {
+    provide { metal.MetalSys, std.sys.Host } {
         let dev = metal.Device.system_default()?
         defer dev.close()
         let queue = dev.new_queue()?
@@ -582,7 +1070,7 @@ test "long context GQA beyond 2048 matches CPU reference" {
 }
 
 test "long context norm and gate with LFM3-shaped heads matches CPU reference" {
-    provide { metal.MetalSys } {
+    provide { metal.MetalSys, std.sys.Host } {
         let dev = metal.Device.system_default()?
         defer dev.close()
         let queue = dev.new_queue()?
@@ -598,7 +1086,7 @@ test "long context norm and gate with LFM3-shaped heads matches CPU reference" {
 }
 
 test "sliding window beyond 2048 and fast path in larger cache match CPU reference" {
-    provide { metal.MetalSys } {
+    provide { metal.MetalSys, std.sys.Host } {
         let dev = metal.Device.system_default()?
         defer dev.close()
         let queue = dev.new_queue()?
@@ -623,7 +1111,7 @@ test "sliding window beyond 2048 and fast path in larger cache match CPU referen
 }
 
 test "8192 context boundary and window cap match CPU reference" {
-    provide { metal.MetalSys } {
+    provide { metal.MetalSys, std.sys.Host } {
         let dev = metal.Device.system_default()?
         defer dev.close()
         let queue = dev.new_queue()?
@@ -637,6 +1125,198 @@ test "8192 context boundary and window cap match CPU reference" {
 
         let capped = Config { q_heads: 2, kv_heads: 1, window: 8192, rope_pairs: 64 }
         t_check_long_case(dev, queue, attn, capped, freq, true, true, 128, 8192, 8191)?
+        ()
+    }
+}
+
+test "ring caches wrap sliding windows and preserve absolute RoPE parity" {
+    provide { metal.MetalSys, std.sys.Host } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let queue = dev.new_queue()?
+        defer queue.close()
+        let attn = Attention.new(dev)?
+        defer attn.close()
+
+        let freq = t_freq(10000.0f32, 64)
+        let stream = Config { q_heads: 2, kv_heads: 1, window: 256, rope_pairs: 32 }
+        t_check_ring_stream_case(dev, queue, attn, stream, freq, true, true, 16, 256, 300)?
+
+        let lfm_ring = Config { q_heads: 16, kv_heads: 4, window: 256, rope_pairs: 64 }
+        t_check_cache_case(dev, queue, attn, lfm_ring, freq, true, true, 2048, 256, 262143)?
+
+        let long_ring = Config { q_heads: 2, kv_heads: 1, window: 2500, rope_pairs: 16 }
+        t_check_cache_case(dev, queue, attn, long_ring, freq, false, false, 1, 2500, 262143)?
+
+        let split_ring = Config { q_heads: 2, kv_heads: 1, window: 9000, rope_pairs: 8 }
+        t_check_cache_case(dev, queue, attn, split_ring, freq, true, true, 64, 9000, 262143)?
+        ()
+    }
+}
+
+test "short kernel ring wrap at 256 is bit-identical to the full-cache kernel" {
+    provide { metal.MetalSys, std.sys.Host } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let queue = dev.new_queue()?
+        defer queue.close()
+        let attn = Attention.new(dev)?
+        defer attn.close()
+
+        let cfg = Config { q_heads: 2, kv_heads: 1, window: 256, rope_pairs: 16 }
+        let freq = t_freq(10000.0f32, 64)
+        let pos = 300u64
+        let cap = 256u64
+        let full_cap = 512u64
+        let start = pos + 1 - 256
+        let q_elems = cfg.q_heads * T_HEAD
+        let kv_elems = cfg.kv_heads * T_HEAD
+
+        let freq_buf = dev.new_buffer(256)?
+        defer freq_buf.close()
+        let q_ring = dev.new_buffer(q_elems * 4)?
+        defer q_ring.close()
+        let k_ring = dev.new_buffer(kv_elems * 4)?
+        defer k_ring.close()
+        let v_ring = dev.new_buffer(kv_elems * 4)?
+        defer v_ring.close()
+        let keys_ring = dev.new_buffer(cap * kv_elems * 4)?
+        defer keys_ring.close()
+        let vals_ring = dev.new_buffer(cap * kv_elems * 4)?
+        defer vals_ring.close()
+        let out_ring = dev.new_buffer(q_elems * 4)?
+        defer out_ring.close()
+        let q_full = dev.new_buffer(q_elems * 4)?
+        defer q_full.close()
+        let k_full = dev.new_buffer(kv_elems * 4)?
+        defer k_full.close()
+        let v_full = dev.new_buffer(kv_elems * 4)?
+        defer v_full.close()
+        let keys_full = dev.new_buffer(full_cap * kv_elems * 4)?
+        defer keys_full.close()
+        let vals_full = dev.new_buffer(full_cap * kv_elems * 4)?
+        defer vals_full.close()
+        let out_full = dev.new_buffer(q_elems * 4)?
+        defer out_full.close()
+
+        freq_buf.write_f32(0, freq)?
+        let q_host: Vec<f32> = []
+        let k_host: Vec<f32> = []
+        let v_host: Vec<f32> = []
+        for i in 0..q_elems {
+            q_host.push(t_value(23000u64, i))
+        }
+        for i in 0..kv_elems {
+            k_host.push(t_value(23001u64, i))
+            v_host.push(t_value(23002u64, i))
+        }
+        q_ring.write_f32(0, q_host.view_of())?
+        k_ring.write_f32(0, k_host.view_of())?
+        v_ring.write_f32(0, v_host.view_of())?
+        q_full.write_f32(0, q_host.view_of())?
+        k_full.write_f32(0, k_host.view_of())?
+        v_full.write_f32(0, v_host.view_of())?
+
+        let ring_keys: Vec<f32> = []
+        let ring_vals: Vec<f32> = []
+        let full_keys: Vec<f32> = []
+        let full_vals: Vec<f32> = []
+        for i in 0..full_cap * kv_elems {
+            full_keys.push(0.0)
+            full_vals.push(0.0)
+        }
+        for i in 0..cap * kv_elems {
+            ring_keys.push(0.0)
+            ring_vals.push(0.0)
+        }
+        for ti in 0..cap {
+            let t = start + ti
+            let slot = t % cap
+            let seed = 24000u64 + t * 13u64
+            for i in 0..kv_elems {
+                let kv = t_value(seed, i)
+                let vv = t_value(seed + 1u64, i)
+                ring_keys[slot * kv_elems + i] = kv
+                ring_vals[slot * kv_elems + i] = vv
+                full_keys[t * kv_elems + i] = kv
+                full_vals[t * kv_elems + i] = vv
+            }
+        }
+        keys_ring.write_f32(0, ring_keys.view_of())?
+        vals_ring.write_f32(0, ring_vals.view_of())?
+        keys_full.write_f32(0, full_keys.view_of())?
+        vals_full.write_f32(0, full_vals.view_of())?
+
+        let cb1 = queue.new_command_buffer()?
+        let enc1 = cb1.compute_encoder()?
+        attn.run(
+            enc1, cfg, freq_buf, q_ring, k_ring, v_ring,
+            keys_ring, vals_ring, out_ring, pos,
+        )?
+        enc1.end()?
+        cb1.commit()?
+        cb1.wait()?
+        enc1.close()
+        cb1.close()
+
+        let cb2 = queue.new_command_buffer()?
+        let enc2 = cb2.compute_encoder()?
+        attn.run(
+            enc2, cfg, freq_buf, q_full, k_full, v_full,
+            keys_full, vals_full, out_full, pos,
+        )?
+        enc2.end()?
+        cb2.commit()?
+        cb2.wait()?
+        enc2.close()
+        cb2.close()
+
+        let got_ring: [f32; 512] = [0.0; 512]
+        let got_full: [f32; 512] = [0.0; 512]
+        out_ring.read_f32(0, mut got_ring[0..q_elems])?
+        out_full.read_f32(0, mut got_full[0..q_elems])?
+        for i in 0..q_elems {
+            assert got_ring[i] == got_full[i]
+        }
+        ()
+    }
+}
+
+test "split-KV context beyond 8192 matches CPU reference for GQA, LFM3 and fallback" {
+    provide { metal.MetalSys, std.sys.Host } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let queue = dev.new_queue()?
+        defer queue.close()
+        let attn = Attention.new(dev)?
+        defer attn.close()
+
+        let freq = t_freq(10000.0f32, 64)
+        let unbounded = Config { q_heads: 4, kv_heads: 2, window: 0, rope_pairs: 8 }
+        t_check_cache_case(dev, queue, attn, unbounded, freq, false, false, 1, 9001, 9000)?
+
+        let lfm_full = Config { q_heads: 16, kv_heads: 4, window: 0, rope_pairs: 32 }
+        let lfm_freq = t_freq(1000000.0f32, 32)
+        t_check_cache_case(dev, queue, attn, lfm_full, lfm_freq, true, true, 2048, 9001, 9000)?
+
+        let fallback = Config { q_heads: 17, kv_heads: 1, window: 0, rope_pairs: 4 }
+        t_check_cache_case(dev, queue, attn, fallback, freq, false, false, 1, 8194, 8193)?
+        ()
+    }
+}
+
+test "full 262144 context last position matches CPU with nonuniform values" {
+    provide { metal.MetalSys, std.sys.Host } {
+        let dev = metal.Device.system_default()?
+        defer dev.close()
+        let queue = dev.new_queue()?
+        defer queue.close()
+        let attn = Attention.new(dev)?
+        defer attn.close()
+
+        let cfg = Config { q_heads: 2, kv_heads: 1, window: 0, rope_pairs: 64 }
+        let freq = t_freq(10000.0f32, 64)
+        t_check_cache_case(dev, queue, attn, cfg, freq, true, true, 2048, 262144, 262143)?
         ()
     }
 }
@@ -676,7 +1356,7 @@ priv fn t_row_rejected(
 }
 
 test "run_row selects a batch row, binds offsets and preserves other data" {
-    provide { metal.MetalSys } {
+    provide { metal.MetalSys, std.sys.Host } {
         let dev = metal.Device.system_default()?
         defer dev.close()
         let queue = dev.new_queue()?
@@ -894,7 +1574,7 @@ test "run_row selects a batch row, binds offsets and preserves other data" {
 }
 
 test "overlimit context, window and position are rejected" {
-    provide { metal.MetalSys } {
+    provide { metal.MetalSys, std.sys.Host } {
         let dev = metal.Device.system_default()?
         defer dev.close()
         let queue = dev.new_queue()?
@@ -903,7 +1583,9 @@ test "overlimit context, window and position are rejected" {
         defer attn.close()
 
         let cfg = Config { q_heads: 1, kv_heads: 1, window: 0, rope_pairs: 0 }
-        let bad_window = Config { q_heads: 1, kv_heads: 1, window: 8193, rope_pairs: 0 }
+        let ring_cfg = Config { q_heads: 1, kv_heads: 1, window: 256, rope_pairs: 0 }
+        let max_window = Config { q_heads: 1, kv_heads: 1, window: 262144, rope_pairs: 0 }
+        let bad_window = Config { q_heads: 1, kv_heads: 1, window: 262145, rope_pairs: 0 }
         let freq = t_freq(10000.0f32, 64)
         let freq_buf = dev.new_buffer(256)?
         defer freq_buf.close()
@@ -919,23 +1601,31 @@ test "overlimit context, window and position are rejected" {
         defer keys_ok.close()
         let vals_ok = dev.new_buffer(8192 * 128 * 4)?
         defer vals_ok.close()
-        let keys_big = dev.new_buffer(8193 * 128 * 4)?
+        let keys_ring = dev.new_buffer(256 * 128 * 4)?
+        defer keys_ring.close()
+        let vals_ring = dev.new_buffer(256 * 128 * 4)?
+        defer vals_ring.close()
+        let keys_big = dev.new_buffer(262145 * 128 * 4)?
         defer keys_big.close()
-        let vals_big = dev.new_buffer(8193 * 128 * 4)?
+        let vals_big = dev.new_buffer(262145 * 128 * 4)?
         defer vals_big.close()
         freq_buf.write_f32(0, freq)?
 
         assert t_row_rejected(queue, attn, bad_window, freq_buf, q_buf, k_buf, v_buf, keys_ok, vals_ok, out_buf, 0, 0)?
         assert t_row_rejected(queue, attn, cfg, freq_buf, q_buf, k_buf, v_buf, keys_ok, vals_ok, out_buf, 8192, 0)?
         assert t_row_rejected(queue, attn, cfg, freq_buf, q_buf, k_buf, v_buf, keys_ok, vals_ok, out_buf, 8193, 0)?
+        assert t_row_rejected(queue, attn, cfg, freq_buf, q_buf, k_buf, v_buf, keys_ok, vals_ok, out_buf, 262144, 0)?
         assert t_row_rejected(queue, attn, cfg, freq_buf, q_buf, k_buf, v_buf, keys_big, vals_big, out_buf, 0, 0)?
-        assert t_row_rejected(queue, attn, cfg, freq_buf, q_buf, k_buf, v_buf, keys_big, vals_big, out_buf, 8192, 0)?
+        assert t_row_rejected(queue, attn, ring_cfg, freq_buf, q_buf, k_buf, v_buf, keys_ring, vals_ring, out_buf, 262144, 0)?
+        assert t_row_rejected(queue, attn, ring_cfg, freq_buf, q_buf, k_buf, v_buf, keys_ok, vals_ok, out_buf, 8192, 0)?
+        assert !t_row_rejected(queue, attn, max_window, freq_buf, q_buf, k_buf, v_buf, keys_ok, vals_ok, out_buf, 0, 0)?
+        assert !t_row_rejected(queue, attn, ring_cfg, freq_buf, q_buf, k_buf, v_buf, keys_ring, vals_ring, out_buf, 262143, 0)?
         ()
     }
 }
 
 test "run_row rejects rows past buffer bounds and offset overflow" {
-    provide { metal.MetalSys } {
+    provide { metal.MetalSys, std.sys.Host } {
         let dev = metal.Device.system_default()?
         defer dev.close()
         let queue = dev.new_queue()?

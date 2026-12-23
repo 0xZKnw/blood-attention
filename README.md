@@ -10,13 +10,34 @@ reduction order of the original kernel: 8 warps (256 threads) per query head,
 `float4` dot products reduced with `simd_sum`, stable softmax with
 `precise::exp`, per-warp V accumulation in key order, and warp-order summation.
 Active windows of at most 2048 scores always use that original single-pass
-kernel unchanged, even when the cache capacity is larger. Active windows above
-2048 scores (up to 8192) use a tiled two-pass kernel with the same fixed
-2048-float score tile: pass 1 computes the global row maximum over 2048-key
-tiles, and pass 2 recomputes scores tile by tile to accumulate `precise::exp`
-weights, the row sum in key order, and V in per-warp key order. Tile sums are
-accumulated deterministically in key order and warp partials are reduced in warp
-order; no per-step allocations or larger threadgroup scratch are used.
+kernel unchanged (including sliding windows over a larger cache), even for
+`pos` beyond 8192. Active windows of 2049..8192 scores use the existing
+deterministic tiled two-pass kernel with the same fixed 2048-float score tile:
+pass 1 computes the global row maximum over 2048-key tiles, and pass 2
+recomputes scores tile by tile to accumulate `precise::exp` weights, the row
+sum in key order, and V in per-warp key order.
+
+Active windows above 8192 scores use a parallel tiled split-KV path for up to
+16 query heads. One 256-thread block per `(query head, 2048-key split)` computes
+a split-local stable FP32 softmax (maximum, sum, and unnormalized V accumulator)
+with the same 8-warp deterministic order and writes a compact partial to a
+preallocated scratch buffer. A second 256-thread block per query head combines
+the partials in ascending split order using stable FP32 rescaling
+(`precise::exp(m - global_max)`), normalizes once, and applies the optional
+gate. The scratch is a bounded fixed-size buffer (`16 * 128 * 132 * 4 =
+1,081,344` bytes, about 1.03 MiB) allocated once by `Attention.new`; there are
+no per-step allocations. Query-head counts above 16 fall back to the
+deterministic sequential tiled kernel for active windows above 8192 (correct,
+but slower).
+
+Sliding layers can use a minimal physical KV ring. When `window > 0` and the
+cache capacity equals `window`, the cache is addressed modulo `capacity` for
+both writes (`pos % capacity`) and reads (`absolute_key % capacity`) while RoPE
+still uses the absolute token position. In that ring mode `pos` may be at or
+above `capacity` up to `262143`. A 256-row ring (`window = 256`, `capacity =
+256`) uses the short single-pass kernel and preserves its exact reduction order
+and parity across wrap; the long and split kernels also honor ring addressing.
+
 Changing head counts, window, frequencies, gate width, or optional norm/gate
 does not reorder any reductions.
 
@@ -32,23 +53,37 @@ make test    # blood test attention --release
 
 ## Operations
 
-Each call to `Attention.run*` appends two compute dispatches plus buffer
-barriers to the caller's `metal.Encoder` (no command-buffer commit or wait):
+Each call to `Attention.run*` appends compute dispatches plus buffer barriers
+to the caller's `metal.Encoder` (no command-buffer commit or wait):
 
 1. **Prepare.** One 64-thread group per query head and per KV head. Each
    thread owns the split-half RoPE pair `(tid, tid + 64)` of the 128-wide head.
    It optionally applies per-head RMSNorm with epsilon `1e-5` using raw BF16
    weights, rotates the pair when `tid < rope_pairs` with
-   `angle = pos * freq[tid]`, writes Q/K back in place, and for K groups appends
-   rotated K and raw V at row `pos` of the shared FP32 cache.
-2. **Attention.** One 256-thread (8-warp) block per query head. It computes
-   causal logits against cache rows `start..pos`, softmaxes them, accumulates V
-   in the shared KV head (`kv_head = head / (q_heads / kv_heads)`), optionally
-   multiplies each head by `sigmoid(dot(x, gate[head]))`, and writes the FP32
-   output. With at most 2048 active scores it dispatches the original
-   single-pass `attention_causal_128` pipeline; with 2049..8192 active scores
-   it dispatches `attention_causal_128_long`, which reuses the same 2048-float
-   score tile across deterministic passes and keeps the same output layout.
+   `angle = pos * freq[tid]` (absolute `pos`), writes Q/K back in place, and
+   for K groups appends rotated K and raw V at cache row `pos` (or
+   `pos % capacity` in ring mode).
+2. **Attention.**
+   - At most 2048 active scores: one 256-thread (8-warp) block per query head
+     runs the original single-pass `attention_causal_128`. It computes causal
+     logits against keys `start..pos`, softmaxes them, accumulates V in the
+     shared KV head (`kv_head = head / (q_heads / kv_heads)`), optionally
+     multiplies each head by `sigmoid(dot(x, gate[head]))`, and writes FP32
+     output.
+   - 2049..8192 active scores, or more than 8192 active scores with more than
+     16 query heads: `attention_causal_128_long` runs the deterministic tiled
+     two-pass computation with the same fixed 2048-float score tile and output
+     layout.
+   - More than 8192 active scores with at most 16 query heads:
+     `attention_causal_128_split` dispatches one block per query head and
+     2048-key split (up to 128 splits) and writes partials to the preallocated
+     scratch buffer. After a buffer barrier, `attention_causal_128_reduce`
+     dispatches one block per query head to combine the splits deterministically
+     and write output. Both dispatches are followed by buffer barriers.
+
+Ring mode applies to every kernel: reads at absolute key `t` use row
+`t % capacity` and writes at `pos` use row `pos % capacity`, while logit, RoPE
+and softmax ordering stay based on absolute positions.
 
 Half-split RoPE means pairs are `(i, i + 64)` for `i = 0..63`, and
 `rope_pairs` selects how many leading pairs rotate; the rest stay identity.
@@ -68,11 +103,11 @@ Window semantics: `window = 0` is unbounded causal attention; a nonzero
 pub struct Config {
     pub q_heads: u64,
     pub kv_heads: u64,
-    pub window: u64 = 0,      // 0 = unbounded, otherwise 1..8192
+    pub window: u64 = 0,      // 0 = unbounded, otherwise 1..262144
     pub rope_pairs: u64 = 0,  // leading split-half pairs, 0..64
 }
 
-pub struct Attention { /* compiled pipelines */ }
+pub struct Attention { /* compiled pipelines + bounded scratch */ }
 
 pub fn Attention.new(dev: metal.Device) -> Attention
     needs { metal.MetalSys } fails { metal.Error }
@@ -84,7 +119,11 @@ pub fn Attention.close(move a: Attention) needs { metal.MetalSys }
 Query heads in each contiguous group of `q_heads / kv_heads` share one KV head.
 `Attention` is reusable across configs; all shape/window/RoPE settings are
 runtime parameters of the compiled pipelines. Choose a config per call and pass
-the desired frequency buffer.
+the desired frequency buffer. `Attention.new` compiles the prepare, short,
+long, split, and reduce compute pipelines and allocates the bounded split-KV
+scratch buffer once.
+Use one instance per concurrently executing queue. The split-KV path reuses
+the instance's scratch buffer between ordered dispatches.
 
 Four feature combinations are available, each with a single-row entry point and
 a `*_row` variant taking a final 0-based `row: u64`:
@@ -95,6 +134,8 @@ a `*_row` variant taking a final 0-based `row: u64`:
 | `Attention.run_row` | `Attention.run_norm_row` | `Attention.run_gate_row` | `Attention.run_norm_gate_row` |
 
 The non-row functions call the corresponding `*_row` function with `row = 0`.
+The public entry points and argument lists are unchanged from the 8192-token
+version.
 
 Common arguments:
 
@@ -105,12 +146,14 @@ Common arguments:
 - `k: metal.Buffer`, `v: metal.Buffer` — FP32 `[rows, kv_heads, 128]`.
   `k` is rotated in place at the selected row; `v` is read.
 - `keys: metal.Buffer`, `vals: metal.Buffer` — shared (not row-offset) FP32
-  caches with rows `[kv_heads, 128]`, capacity `keys.length() / row_bytes`,
-  and `pos < capacity`. Both buffers must have equal byte length. They are
-  preserved except that row `pos` is written by prepare.
+  caches with rows `[kv_heads, 128]`, capacity `keys.length() / row_bytes`
+  (at most 262144), and equal byte lengths. They are preserved except that the
+  cache row written by prepare (`pos`, or `pos % capacity` for a ring) is
+  updated. For a ring (`window > 0` and `capacity == window`), `pos` may be
+  greater than or equal to capacity up to `262143`; otherwise `pos < capacity`.
 - `out: metal.Buffer` — FP32 `[rows, q_heads, 128]`; the selected row is
   overwritten.
-- `pos: u64` — current token position (`0`-based, must be below cache capacity).
+- `pos: u64` — current absolute token position (`0`-based, below `262144`).
 
 For the row variants, `x`, `q`, `k`, `v`, and `out` are contiguous larger
 buffers; each is bound at its selected row's byte offset via
@@ -121,7 +164,8 @@ that large for its own width (`x` and `q`/`out` and `k`/`v` widths differ, so
 each is checked separately). Buffers larger than the required minimum are
 accepted. Cache buffers, norms, gate weights, and frequencies are never
 offset and remain shared across the batch. Rows other than the selected one are
-untouched, as are all cache rows except `pos`.
+untouched, as are all cache rows except the row written at `pos` (or
+`pos % capacity` in ring mode).
 
 Feature-specific arguments:
 
@@ -142,14 +186,23 @@ frequencies, and `q_heads * hidden * 2` for gate. Q/K/V/out row indexing uses
 32-bit offsets relative to the bound row, so `q_heads * 128` etc. must fit
 32-bit element indexing.
 
-**Context limit:** cache capacity is limited to **8192 tokens** (documented and
-checked; larger keys buffers fail validation), and `pos` must be below capacity.
-The score scratch remains a fixed 2048-float threadgroup array in both
-attention kernels. For at most 2048 active scores the original single-pass
-kernel and reduction order are used unchanged (including sliding windows over a
-larger cache); for 2049..8192 active scores the long kernel performs the
-deterministic two-pass tiled computation with the same scratch size and the same
-API and buffers.
+**Context limit:** positions are limited to **262144 tokens** (`pos` in
+`0..262143`) and cache capacity to **262144 rows** (larger buffers and
+`window > 262144` fail validation). For unbounded or normal caches `pos` must
+be below capacity. For a physical ring (`window > 0 && capacity == window`),
+`pos` may exceed capacity up to `262143`; writes and reads wrap modulo
+`capacity`. The library does not implement rollback; a caller that needs to
+rewind a ring (or in-place Q/K rotations) must save and restore the affected
+cache rows and vectors as needed.
+
+Active windows of at most 2048 scores use the original single-pass kernel with
+a fixed 2048-float threadgroup score array. Active windows of 2049..8192 use
+the deterministic tiled two-pass kernel with the same scratch. Active windows
+above 8192 and at most 16 query heads use split-KV with a bounded preallocated
+scratch buffer of 1,081,344 bytes (16 heads × 128 splits × 132 floats);
+more than 16 query heads fall back to the sequential tiled two-pass kernel.
+No per-step buffer allocation, larger threadgroup scratch, or atomics are
+used.
 
 After all calls, the caller ends the encoder, commits and waits on the command
 buffer before reading buffers from the CPU, and closes all Metal resources
@@ -158,18 +211,24 @@ including `Attention`.
 ## Validation
 
 The library validates before binding: positive head counts with
-`q_heads % kv_heads == 0`, `q_heads`/`kv_heads <= 65535`, window at most 8192,
-`rope_pairs <= 64`, minimum buffer lengths, cache row alignment/capacity (at
-most 8192 rows)/equal lengths, `pos < capacity`, positive gate width, and
-checked row offsets (bounds and `u64` overflow). Errors are returned as
-`metal.Error`.
+`q_heads % kv_heads == 0`, `q_heads`/`kv_heads <= 65535`, window at most
+262144, `rope_pairs <= 64`, minimum buffer lengths, cache row
+alignment/capacity (at most 262144 rows)/equal lengths, `pos < 262144`,
+non-ring `pos < capacity` (ring mode allows `pos >= capacity` when
+`window > 0` and `capacity == window`), positive gate width, and checked row
+offsets (bounds and `u64` overflow). Errors are returned as `metal.Error`.
 
 ## Tests
 
 `attention/attention_tests.blood` compares GPU results and cache rows against an
 independent CPU reference (including BF16 norm weights, F16 gate decoding,
-RoPE cos/sin, causal softmax, GQA groups, window start, and sigmoid gate). Cases
-cover:
+RoPE cos/sin at absolute positions, causal softmax, GQA groups, window start,
+ring modulo addressing, and sigmoid gate). Run the test process under the
+same exclusive GPU lock as other workloads on a shared machine.
+Peak test memory stays below 3 GiB (the largest full-context case
+uses 128 MiB key and value buffers plus matching host references).
+
+Cases cover:
 
 - general GQA (4 Q / 2 KV) with window 5, 3 rotating RoPE pairs, 12 token
   positions, all four norm/gate combinations;
@@ -191,8 +250,25 @@ cover:
   active scores;
 - the 8192 boundary (`pos = 8191`, 8192-row cache) for unbounded and
   `window = 8192`, including norm + gate;
-- rejection of `window = 8193`, cache capacity 8193, and out-of-range
-  `pos = 8192` / `8193`;
+- ring streaming: 300 token positions through a physical 256-row ring
+  (`window = 256`) with norm + gate and absolute RoPE, checking every output and
+  the final ring contents after wrap;
+- direct short-kernel parity: at `pos = 300` with `window = 256`, a wrapped
+  256-row ring and a 512-row full cache holding the same logical window produce
+  bit-identical FP32 outputs;
+- prefilled ring cases at `pos = 262143` with `capacity == window`: 256-row
+  LFM3-shaped 16 Q / 4 KV with norm + gate (short kernel), 2500-row ring (long
+  kernel), and 9000-row ring (split-KV kernel), checking output and every ring
+  slot (untouched slots preserved, write slot updated);
+- split-KV cases above 8192 active scores: 4 Q / 2 KV unbounded at 9001 active
+  scores, LFM3-shaped 16 Q / 4 KV with norm + gate at 9001 active scores, and
+  the generic >16-head fallback (17 Q / 1 KV) at 8194 active scores;
+- full 262144-token cache at `pos = 262143` (2 Q / 1 KV, norm + gate,
+  nonuniform keys/values across all 262144 positions) compared against the CPU
+  reference;
+- rejection of `window = 262145`, cache capacity 262145, and out-of-range
+  `pos = 262144` (including in ring mode), plus acceptance of
+  `window = 262144` and ring mode at `pos = 262143` with a 256-row cache;
 - preserved short-context cases (general GQA and the 128-wide LFM3-shaped
   paths) whose CPU comparisons guard the unchanged fast-path reduction order.
 
